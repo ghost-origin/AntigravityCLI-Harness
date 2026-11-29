@@ -195,6 +195,8 @@ class WindowDocker:
     SWP_NOACTIVATE = 0x0010
     SWP_NOMOVE = 0x0002
     SWP_NOSIZE = 0x0001
+    HWND_TOPMOST = ctypes.c_void_p(-1)
+    HWND_NOTOPMOST = ctypes.c_void_p(-2)
     DWMWA_EXTENDED_FRAME_BOUNDS = 9
 
     def __init__(self, on_edge_closed=None, on_term_title_changed=None):
@@ -206,14 +208,34 @@ class WindowDocker:
         self._thread = None
         self.term_hwnd = 0
         self.edge_hwnd = 0
+        self.topmost = False
         self.prev_t = None
         self.prev_s = None
         self.last_fg = 0
-        self.last_min_state = False
+        self.last_t_min = False
+        self.last_e_min = False
         self.last_term_title = ''
         self.last_display_sig = None
         if self.enabled:
             self.u32, self.dwm = _setup_win32()
+
+    def _apply_topmost_hwnd(self, hwnd, enabled: bool):
+        if not self.enabled or not hwnd or not self.u32.IsWindow(hwnd):
+            return
+        z = self.HWND_TOPMOST if enabled else self.HWND_NOTOPMOST
+        self.u32.SetWindowPos(hwnd, z, 0, 0, 0, 0, self.SWP_NOMOVE | self.SWP_NOSIZE | self.SWP_NOACTIVATE)
+
+    def set_topmost(self, enabled: bool) -> bool:
+        with self._lock:
+            self.topmost = bool(enabled)
+            th = self.term_hwnd
+            eh = self.edge_hwnd
+        if self.enabled:
+            if th and not self.u32.IsIconic(th):
+                self._apply_topmost_hwnd(th, self.topmost)
+            if eh and not self.u32.IsIconic(eh):
+                self._apply_topmost_hwnd(eh, self.topmost)
+        return self.topmost
 
     def _display_sig(self, th, eh):
         if not self.enabled:
@@ -314,9 +336,14 @@ class WindowDocker:
                 self.edge_hwnd, self.term_hwnd, 0, 0, 0, 0,
                 self.SWP_NOMOVE | self.SWP_NOSIZE | self.SWP_NOACTIVATE,
             )
+            if self.topmost:
+                self._apply_topmost_hwnd(self.term_hwnd, True)
+                self._apply_topmost_hwnd(self.edge_hwnd, True)
             self.u32.SetForegroundWindow(self.term_hwnd)
             self.prev_t = self._vis_rect(self.term_hwnd)
             self.prev_s = self._vis_rect(self.edge_hwnd)
+            self.last_t_min = bool(self.u32.IsIconic(self.term_hwnd))
+            self.last_e_min = bool(self.u32.IsIconic(self.edge_hwnd))
             self.last_term_title = self._window_title(self.term_hwnd)
             self.last_display_sig = self._display_sig(self.term_hwnd, self.edge_hwnd)
 
@@ -328,6 +355,14 @@ class WindowDocker:
 
     def stop(self):
         self._stop.set()
+        with self._lock:
+            was_top = self.topmost
+            th = self.term_hwnd
+            eh = self.edge_hwnd
+            self.topmost = False
+        if was_top and self.enabled:
+            self._apply_topmost_hwnd(th, False)
+            self._apply_topmost_hwnd(eh, False)
 
     def _loop(self):
         while not self._stop.is_set():
@@ -356,18 +391,32 @@ class WindowDocker:
 
             t_min = bool(self.u32.IsIconic(th))
             e_min = bool(self.u32.IsIconic(eh))
-            if t_min != self.last_min_state:
-                self.last_min_state = t_min
-                if t_min and not e_min:
-                    self.u32.ShowWindow(eh, 6)
-                elif not t_min and e_min:
-                    self.u32.ShowWindow(eh, 4)
+            with self._lock:
+                is_top = self.topmost
+
+            # Allow independent minimize of either window while keeping the visible partner on top
+            if t_min != self.last_t_min or e_min != self.last_e_min:
+                was_either_min = self.last_t_min or self.last_e_min
+                self.last_t_min = t_min
+                self.last_e_min = e_min
+                if is_top:
+                    if not t_min:
+                        self._apply_topmost_hwnd(th, True)
+                    if not e_min:
+                        self._apply_topmost_hwnd(eh, True)
+                if was_either_min and not t_min and not e_min:
                     time.sleep(0.05)
                     self.prev_t = self._vis_rect(th)
                     self.prev_s = self._vis_rect(eh)
                 time.sleep(0.05)
                 continue
+
             if t_min or e_min:
+                if is_top:
+                    if not t_min:
+                        self._apply_topmost_hwnd(th, True)
+                    if not e_min:
+                        self._apply_topmost_hwnd(eh, True)
                 time.sleep(0.1)
                 continue
 
@@ -384,6 +433,9 @@ class WindowDocker:
                     sw = max(MIN_SIDEBAR_W, min(cur_s[2] - cur_s[0], int(round(ww * 0.55))))
                     new_s = (cur_t[2], cur_t[1], cur_t[2] + sw, cur_t[3])
                     self._set_vis_rect(eh, new_s)
+                    if is_top:
+                        self._apply_topmost_hwnd(th, True)
+                        self._apply_topmost_hwnd(eh, True)
                     self.prev_t = self._vis_rect(th) or cur_t
                     self.prev_s = self._vis_rect(eh) or new_s
                 continue
@@ -393,8 +445,12 @@ class WindowDocker:
             if fg != self.last_fg:
                 self.last_fg = fg
                 if fg == th:
+                    if is_top:
+                        self._apply_topmost_hwnd(th, True)
                     self.u32.SetWindowPos(eh, th, 0, 0, 0, 0, self.SWP_NOMOVE | self.SWP_NOSIZE | self.SWP_NOACTIVATE)
                 elif fg == eh:
+                    if is_top:
+                        self._apply_topmost_hwnd(eh, True)
                     self.u32.SetWindowPos(th, eh, 0, 0, 0, 0, self.SWP_NOMOVE | self.SWP_NOSIZE | self.SWP_NOACTIVATE)
 
             cur_t = self._vis_rect(th)

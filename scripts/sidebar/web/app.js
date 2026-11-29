@@ -9,6 +9,13 @@
   var btnFilter = document.getElementById('btnFilter');
   var btnAutoScroll = document.getElementById('btnAutoScroll');
   var btnTheme = document.getElementById('btnTheme');
+  var btnPin = document.getElementById('btnPin');
+  var metricGpuWrap = document.getElementById('metricGpuWrap');
+  var metricGpuVal = document.getElementById('metricGpuVal');
+  var metricVramWrap = document.getElementById('metricVramWrap');
+  var metricVramVal = document.getElementById('metricVramVal');
+  var metricRamWrap = document.getElementById('metricRamWrap');
+  var metricRamVal = document.getElementById('metricRamVal');
   var clipBanner = document.getElementById('clipBanner');
   var clipImg = document.getElementById('clipImg');
   var clipName = document.getElementById('clipName');
@@ -26,8 +33,48 @@
     toastTimer: null,
     mermaidSeq: 0,
     menuOpen: false,
-    ctxConv: null
+    ctxConv: null,
+    topmost: false
   };
+
+  function applyTopmostUI(enabled) {
+    state.topmost = !!enabled;
+    btnPin.classList.toggle('pinned', state.topmost);
+    btnPin.setAttribute('aria-pressed', state.topmost ? 'true' : 'false');
+    btnPin.title = state.topmost ? '已置顶终端与侧边栏（点击取消置顶）' : '固定终端与侧边栏到桌面最上层';
+  }
+
+  function setMetricLevel(el, pct) {
+    el.classList.remove('warn', 'high');
+    if (pct >= 85) el.classList.add('high');
+    else if (pct >= 60) el.classList.add('warn');
+  }
+
+  function updateMetricsUI(m) {
+    if (!m) return;
+    if (m.gpu_available && typeof m.gpu_pct === 'number') {
+      metricGpuWrap.classList.remove('hidden');
+      metricGpuVal.textContent = m.gpu_pct + '%';
+      setMetricLevel(metricGpuVal, m.gpu_pct);
+      metricGpuWrap.title = (m.gpu_name ? (m.gpu_name + ' · ') : '') + 'GPU 计算利用率 ' + m.gpu_pct + '%';
+    } else {
+      metricGpuWrap.classList.add('hidden');
+    }
+    if (m.gpu_available && typeof m.vram_pct === 'number') {
+      metricVramWrap.classList.remove('hidden');
+      metricVramVal.textContent = m.vram_pct + '%';
+      setMetricLevel(metricVramVal, m.vram_pct);
+      metricVramWrap.title = '显存占用 ' + m.vram_used_gb + ' / ' + m.vram_total_gb + ' GB (' + m.vram_pct + '%)';
+    } else {
+      metricVramWrap.classList.add('hidden');
+    }
+    if (typeof m.ram_pct === 'number') {
+      metricRamWrap.classList.remove('hidden');
+      metricRamVal.textContent = m.ram_pct + '%';
+      setMetricLevel(metricRamVal, m.ram_pct);
+      metricRamWrap.title = '系统内存占用 ' + m.ram_used_gb + ' / ' + m.ram_total_gb + ' GB (' + m.ram_pct + '%)';
+    }
+  }
 
   function getTheme() {
     return document.documentElement.getAttribute('data-theme') || 'dark';
@@ -122,6 +169,22 @@
     var cur = getTheme();
     applyTheme(cur === 'dark' ? 'light' : 'dark');
     renderFeed();
+  });
+
+  btnPin.addEventListener('click', function () {
+    var next = !state.topmost;
+    fetch('/api/topmost', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled: next })
+    }).then(function (r) { return r.json(); }).then(function (res) {
+      if (res && res.ok) {
+        applyTopmostUI(res.topmost);
+        showToast(res.topmost ? '已固定终端与侧边栏到最上层' : '已取消置顶');
+      }
+    }).catch(function () {
+      showToast('置顶切换失败');
+    });
   });
 
   btnFilter.addEventListener('click', function () {
@@ -493,9 +556,22 @@
       try {
         var snap = JSON.parse(ev.data);
         state.snapshot = snap;
+        applyTopmostUI(snap.topmost);
+        updateMetricsUI(snap.metrics);
         updateConversations(snap);
         updateClipboardBanner(snap.clipboard);
         renderFeed();
+      } catch (e) {}
+    });
+    es.addEventListener('metrics', function (ev) {
+      try {
+        updateMetricsUI(JSON.parse(ev.data));
+      } catch (e) {}
+    });
+    es.addEventListener('topmost', function (ev) {
+      try {
+        var d = JSON.parse(ev.data);
+        applyTopmostUI(d.topmost);
       } catch (e) {}
     });
     es.addEventListener('clipboard', function (ev) {

@@ -26,6 +26,26 @@
       <button id="btnFilter" class="chip" title="切换显示全部内容或仅显示公式与图表">全部对话</button>
       <button id="btnAutoScroll" class="chip active" title="新消息到达时自动滚动到底部">自动滚动</button>
       <button id="btnTheme" class="chip" title="切换深色或浅色主题">浅色</button>
+      <button id="btnPin" class="pin-btn" type="button" aria-pressed="false" title="固定终端与侧边栏到桌面最上层">
+        <svg class="pin-icon" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M12 17v5"></path>
+          <path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"></path>
+        </svg>
+      </button>
+    </div>
+    <div id="metricsBar" class="topbar-row metrics-bar">
+      <span id="metricGpuWrap" class="metric-pill hidden" title="GPU 计算利用率">
+        <span class="metric-label">GPU</span>
+        <span id="metricGpuVal" class="metric-val">--%</span>
+      </span>
+      <span id="metricVramWrap" class="metric-pill hidden" title="GPU 显存利用率">
+        <span class="metric-label">显存</span>
+        <span id="metricVramVal" class="metric-val">--%</span>
+      </span>
+      <span id="metricRamWrap" class="metric-pill" title="系统内存占用率">
+        <span class="metric-label">内存</span>
+        <span id="metricRamVal" class="metric-val">--%</span>
+      </span>
     </div>
   </header>
 

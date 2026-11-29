@@ -37,6 +37,7 @@ DOCK_REG_DIR = pathlib.Path(HARNESS_CFG.get('sidebar', {}).get('dock_registry_di
 TAB_CONV_RE = re.compile(r'\[([0-9a-fA-F]{8})\]')
 
 sys.path.insert(0, str(SCRIPT_DIR))
+import system_monitor as sm  # noqa: E402
 import transcript_watcher as tw  # noqa: E402
 import window_docker as wd  # noqa: E402
 
@@ -76,6 +77,9 @@ class SidebarState:
         self.messages = []
         self.conversations = []
         self.clipboard = tw.ClipboardImageWatcher() if enable_clipboard else None
+        self.sysmon = sm.SystemMonitor()
+        self.metrics = self.sysmon.sample()
+        self.topmost = False
         self.lock = threading.Lock()
         self.clients = set()
         self.stop_event = threading.Event()
@@ -150,7 +154,17 @@ class SidebarState:
                 'conversations': list(self.conversations),
                 'messages': list(self.messages),
                 'clipboard': self.clipboard.meta() if self.clipboard else {'has_image': False},
+                'topmost': self.topmost,
+                'metrics': dict(self.metrics),
             }
+
+    def refresh_metrics(self):
+        sample = self.sysmon.sample()
+        with self.lock:
+            changed = (sample != self.metrics)
+            self.metrics = sample
+        if changed:
+            self.broadcast('metrics', sample)
 
     def refresh(self, force: bool = False):
         convs = tw.list_conversations(self.brain_dir)
@@ -303,6 +317,8 @@ def make_handler(state: SidebarState, server_ref: dict):
                 return self._send_json(200, {'ok': True, 'active_conv': state.active_conv})
             if path == '/api/snapshot':
                 return self._send_json(200, state.snapshot())
+            if path == '/api/metrics':
+                return self._send_json(200, state.sysmon.sample())
             if path == '/api/clipboard/image':
                 if not state.clipboard or not state.clipboard.image_bytes:
                     return self._send_json(404, {'error': 'no clipboard image'})
@@ -380,6 +396,14 @@ def make_handler(state: SidebarState, server_ref: dict):
                     state.clipboard.clear()
                     state.broadcast('clipboard', state.clipboard.meta())
                 return self._send_json(200, {'ok': True})
+            if parsed.path == '/api/topmost':
+                docker = server_ref.get('docker')
+                enabled = bool(data.get('enabled', False))
+                actual = docker.set_topmost(enabled) if docker else enabled
+                with state.lock:
+                    state.topmost = actual
+                state.broadcast('topmost', {'topmost': actual})
+                return self._send_json(200, {'ok': True, 'topmost': actual})
             if parsed.path == '/api/dock':
                 docker = server_ref.get('docker')
                 th = int(data.get('term_hwnd') or 0)
@@ -414,6 +438,8 @@ def trigger_shutdown(state: SidebarState, server_ref: dict):
     docker = server_ref.get('docker')
     if docker:
         docker.stop()
+    if getattr(state, 'sysmon', None):
+        state.sysmon.close()
     reg = server_ref.get('dock_reg_file')
     if reg:
         try:
@@ -466,6 +492,7 @@ def main():
         }, indent=2), encoding='utf-8')
 
     def poll_loop():
+        last_metrics_at = 0.0
         while not state.stop_event.is_set():
             if args.parent_pid and not process_alive(args.parent_pid):
                 trigger_shutdown(state, server_ref)
@@ -474,6 +501,13 @@ def main():
                 state.refresh(force=False)
             except Exception:
                 pass
+            now_mono = time.monotonic()
+            if now_mono - last_metrics_at >= 1.5:
+                last_metrics_at = now_mono
+                try:
+                    state.refresh_metrics()
+                except Exception:
+                    pass
             time.sleep(0.35)
 
     threading.Thread(target=poll_loop, daemon=True).start()
