@@ -67,3 +67,14 @@ warn_tokens = 400000
 trigger_tokens = 450000
 eof_compact_tokens = 150000
 cooldown_seconds = 180
+
+[quota]
+# Auto-resume when an unfinished long-running task pauses on the 5-hour quota limit.
+# Timer duration = detected quota reset time + buffer_seconds (default 120s = +2 minutes).
+enabled = true
+timer_dir = ${REPO_ROOT}/tmp/quota_timers
+status_dir = ${REPO_ROOT}/logs/watchdogs
+buffer_seconds = 120
+max_wait_minutes = 360
+probe_commands = usage,context
+resume_prompt = continue the current work

@@ -7,7 +7,8 @@ param(
     [int]$CharDelayMs = 0,
     [int]$EnterDelayMs = 180,
     [string]$AltKey = '',
-    [int]$AltDelayMs = 150
+    [int]$AltDelayMs = 150,
+    [switch]$Escape
 )
 
 $ErrorActionPreference = 'Continue'
@@ -24,8 +25,8 @@ if ($AltKey) {
     }
     $altChar = $trimmedAlt[0]
 }
-if (-not $Text -and $EnterCount -le 0 -and $altChar -eq [char]0) {
-    Write-Error 'Either -Text, -TextBase64, -EnterCount > 0, or -AltKey must be provided.'
+if (-not $Text -and $EnterCount -le 0 -and $altChar -eq [char]0 -and -not $Escape) {
+    Write-Error 'Either -Text, -TextBase64, -EnterCount > 0, -AltKey, or -Escape must be provided.'
     exit 1
 }
 
@@ -123,7 +124,7 @@ public class ConsoleInject {
         return WriteConsoleInputW(handle, seq, (uint)seq.Length, out written);
     }
 
-    public static bool Send(uint pid, string text, int enterCount, int charDelayMs, int enterDelayMs, char altKey, int altDelayMs) {
+    public static bool Send(uint pid, string text, int enterCount, int charDelayMs, int enterDelayMs, char altKey, int altDelayMs, bool sendEscape) {
         LastStage = 0;
         LastError = 0;
         FreeConsole();
@@ -172,6 +173,15 @@ public class ConsoleInject {
         if (ok && altKey != '\0') {
             if (hadPriorInput && altDelayMs > 0) System.Threading.Thread.Sleep(altDelayMs);
             ok = WriteAltCombo(handle, altKey);
+            hadPriorInput = true;
+        }
+        if (ok && sendEscape) {
+            if (hadPriorInput && altDelayMs > 0) System.Threading.Thread.Sleep(altDelayMs);
+            INPUT_RECORD[] esc = new INPUT_RECORD[] {
+                MakeRaw(true,  0x1B, 0x01, '\x1b', 0),
+                MakeRaw(false, 0x1B, 0x01, '\x1b', 0)
+            };
+            ok = WriteConsoleInputW(handle, esc, (uint)esc.Length, out written);
         }
         if (!ok) {
             LastStage = 3;
@@ -184,11 +194,12 @@ public class ConsoleInject {
 }
 "@
 
-$result = [ConsoleInject]::Send([uint32]$ProcessId, $Text, $EnterCount, $CharDelayMs, $EnterDelayMs, $altChar, $AltDelayMs)
+$result = [ConsoleInject]::Send([uint32]$ProcessId, $Text, $EnterCount, $CharDelayMs, $EnterDelayMs, $altChar, $AltDelayMs, [bool]$Escape)
 $altLabel = if ($altChar -ne [char]0) { [string]$altChar } else { '' }
+$escLabel = if ($Escape) { '1' } else { '0' }
 $line = (Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + ' pid=' + $ProcessId + ' ok=' + $result +
     ' stage=' + [ConsoleInject]::LastStage + ' err=' + [ConsoleInject]::LastError +
-    ' enters=' + $EnterCount + ' alt=' + $altLabel + ' text=' + $Text
+    ' enters=' + $EnterCount + ' alt=' + $altLabel + ' esc=' + $escLabel + ' text=' + $Text
 $dir = Split-Path $LogFile -Parent
 try {
     if (-not (Test-Path $dir)) {

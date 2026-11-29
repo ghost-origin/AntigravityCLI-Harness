@@ -30,10 +30,29 @@ def _cfg_int(section: str, key: str, default: int) -> int:
     return default
 
 
+def _cfg_str(section: str, key: str, default: str) -> str:
+    v = HARNESS_CFG.get(section, {}).get(key, '')
+    return v if v else default
+
+
+def _cfg_bool(section: str, key: str, default: bool) -> bool:
+    v = str(HARNESS_CFG.get(section, {}).get(key, '')).strip().lower()
+    if v in ('1', 'true', 'yes', 'on'):
+        return True
+    if v in ('0', 'false', 'no', 'off'):
+        return False
+    return default
+
+
 WARN_TOKENS = int(os.environ.get('AUTO_COMPACT_WARN_TOKENS', str(_cfg_int('thresholds', 'warn_tokens', 400000))))
 TRIGGER_TOKENS = int(os.environ.get('AUTO_COMPACT_TRIGGER_TOKENS', str(_cfg_int('thresholds', 'trigger_tokens', 450000))))
 EOF_COMPACT_TOKENS = int(os.environ.get('AUTO_COMPACT_EOF_TOKENS', str(_cfg_int('thresholds', 'eof_compact_tokens', 150000))))
 COOLDOWN_SECONDS = int(os.environ.get('AUTO_COMPACT_COOLDOWN_SECONDS', str(_cfg_int('thresholds', 'cooldown_seconds', 180))))
+
+QUOTA_RESUME_ENABLED = os.environ.get('AGY_QUOTA_RESUME_ENABLED', '1' if _cfg_bool('quota', 'enabled', True) else '0').strip().lower() not in ('0', 'false', 'no', 'off')
+QUOTA_BUFFER_SECONDS = int(os.environ.get('AGY_QUOTA_BUFFER_SECONDS', str(_cfg_int('quota', 'buffer_seconds', 120))))
+QUOTA_MAX_WAIT_MINUTES = int(os.environ.get('AGY_QUOTA_MAX_WAIT_MINUTES', str(_cfg_int('quota', 'max_wait_minutes', 360))))
+QUOTA_RESUME_PROMPT = os.environ.get('AGY_QUOTA_RESUME_PROMPT', _cfg_str('quota', 'resume_prompt', 'continue the current work'))
 
 
 def cfg_path(section: str, key: str, fallback: pathlib.Path) -> pathlib.Path:
@@ -41,6 +60,12 @@ def cfg_path(section: str, key: str, fallback: pathlib.Path) -> pathlib.Path:
     return pathlib.Path(v) if v else fallback
 
 EOF_RE = re.compile(r'unexpected\s+eof|stream\s+reading\s+error|\beof\b|stream\s+closed', re.IGNORECASE)
+QUOTA_EXHAUSTED_RE = re.compile(
+    r'RESOURCE_EXHAUSTED|QUOTA_EXHAUSTED|quota[\s_-]*exhausted|exceeded.*quota|quota.*exceeded|'
+    r'usage\s+limit|5[- ]?hour.*(?:limit|quota)|rate[\s_-]*limit.*(?:exceeded|reached)|'
+    r'HTTP\s*429|\bstatus(?:_code)?[\s:=]*429\b|\bcode\s*429\b',
+    re.IGNORECASE,
+)
 
 BREAKDOWN_DIRECTIVE = (
     'Break down the remaining task into smaller, decoupled pieces, run a brief planning pass, '
@@ -342,6 +367,260 @@ def make_system_msg(text: str) -> dict:
     return {'injectSteps': [{'systemMessage': {'systemMessage': text}}]}
 
 
+def parse_iso_utc(raw: str) -> datetime.datetime | None:
+    s = str(raw or '').strip()
+    if not s:
+        return None
+    if s.endswith('Z') or s.endswith('z'):
+        s = s[:-1] + '+00:00'
+    try:
+        dt = datetime.datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.datetime.now().astimezone().tzinfo)
+        return dt.astimezone(datetime.timezone.utc)
+    except Exception:
+        return None
+
+
+def parse_quota_reset_time(
+    text: str,
+    now_utc: datetime.datetime | None = None,
+    max_wait_minutes: int = 360,
+) -> tuple[datetime.datetime | None, str]:
+    """Parse quota reset UTC timestamp from error or CLI output text.
+
+    Returns (reset_utc, status_tag) where status_tag is one of:
+    'iso', 'seconds', 'relative', 'clock', 'exceeds_max_wait', or ''.
+    """
+    if not text:
+        return None, ''
+    now = now_utc or datetime.datetime.now(datetime.timezone.utc)
+    max_sec = max(60, int(max_wait_minutes) * 60)
+
+    def _validate(candidate: datetime.datetime | None, tag: str) -> tuple[datetime.datetime | None, str]:
+        if candidate is None:
+            return None, ''
+        delta = (candidate - now).total_seconds()
+        if delta < -60:
+            return None, ''
+        if delta < 0:
+            return now, tag
+        if delta > max_sec:
+            return None, 'exceeds_max_wait'
+        return candidate, tag
+
+    # 0. Prioritize explicit "Five Hour Limit" section (agy /usage prints Weekly Limit before Five Hour Limit)
+    m_5h = re.search(
+        r'Five\s+Hour\s+Limit[\s\S]{0,260}?(?:refreshes?|resets?)\s+in[^\n\r\d]{0,20}'
+        r'(?:(?P<d>\d+)\s*(?:days?|d|天)\s*)?'
+        r'(?:(?P<h>\d+)\s*(?:hours?|hrs?|h|小时)\s*)?'
+        r'(?:(?P<m>\d+)\s*(?:minutes?|mins?|m|分钟|分)\s*)?'
+        r'(?:(?P<s>\d+)\s*(?:seconds?|secs?|s|秒))?',
+        text,
+        re.IGNORECASE,
+    )
+    if m_5h and any(m_5h.group(k) for k in ('d', 'h', 'm', 's')):
+        total = (
+            int(m_5h.group('d') or 0) * 86400
+            + int(m_5h.group('h') or 0) * 3600
+            + int(m_5h.group('m') or 0) * 60
+            + int(m_5h.group('s') or 0)
+        )
+        if total > 0:
+            return _validate(now + datetime.timedelta(seconds=total), 'five_hour_relative')
+
+    # 1. Explicit ISO-8601 timestamp
+    m_iso = re.search(
+        r'(?:reset[_\s-]*time|resets?\s+at|refreshes?\s+at|until|after|retry[_\s-]*at|重置时间)?[\s:=("\']*'
+        r'(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2}))',
+        text,
+        re.IGNORECASE,
+    )
+    if m_iso:
+        dt = parse_iso_utc(m_iso.group(1).replace(' ', 'T'))
+        res, tag = _validate(dt, 'iso')
+        if res is not None or tag == 'exceeds_max_wait':
+            return res, tag
+
+    # 2. Explicit reset_in_seconds / retry_after
+    m_sec = re.search(
+        r'(?:reset_in_seconds|retry[_-]?after|resetInSeconds)["\'\s:=]+(\d+)',
+        text,
+        re.IGNORECASE,
+    )
+    if m_sec:
+        secs = int(m_sec.group(1))
+        return _validate(now + datetime.timedelta(seconds=secs), 'seconds')
+
+    # 3. Relative duration across all matches (English & Chinese; supports "Refreshes in" / "Resets in" + days)
+    rel_pat = re.compile(
+        r'(?:refreshes?\s+in|resets?\s+in|try\s+again\s+in|retry\s+in|available\s+in|wait|重置倒计时)[^\n\r\d]{0,20}'
+        r'(?:(?P<d>\d+)\s*(?:days?|d|天)\s*)?'
+        r'(?:(?P<h>\d+)\s*(?:hours?|hrs?|h|小时)\s*)?'
+        r'(?:(?P<m>\d+)\s*(?:minutes?|mins?|m|分钟|分)\s*)?'
+        r'(?:(?P<s>\d+)\s*(?:seconds?|secs?|s|秒))?',
+        re.IGNORECASE,
+    )
+    saw_exceed = False
+    for m_rel in rel_pat.finditer(text):
+        if any(m_rel.group(k) for k in ('d', 'h', 'm', 's')):
+            total = (
+                int(m_rel.group('d') or 0) * 86400
+                + int(m_rel.group('h') or 0) * 3600
+                + int(m_rel.group('m') or 0) * 60
+                + int(m_rel.group('s') or 0)
+            )
+            if total > 0:
+                res, tag = _validate(now + datetime.timedelta(seconds=total), 'relative')
+                if res is not None:
+                    return res, tag
+                if tag == 'exceeds_max_wait':
+                    saw_exceed = True
+    if saw_exceed:
+        return None, 'exceeds_max_wait'
+
+    # Chinese suffix form: "2小时15分钟后重置"
+    m_zh = re.search(
+        r'(?:(?P<h>\d+)\s*小时\s*)?(?:(?P<m>\d+)\s*分钟?\s*)?(?:(?P<s>\d+)\s*秒\s*)?后\s*(?:重置|恢复)',
+        text,
+    )
+    if m_zh and any(m_zh.group(k) for k in ('h', 'm', 's')):
+        total = int(m_zh.group('h') or 0) * 3600 + int(m_zh.group('m') or 0) * 60 + int(m_zh.group('s') or 0)
+        if total > 0:
+            return _validate(now + datetime.timedelta(seconds=total), 'relative')
+
+    # 4. Local clock time ("resets at 04:15", "resets at 4:15 PM", "重置时间 04:15")
+    m_clk = re.search(
+        r'(?:resets?\s+at|available\s+at|重置时间|恢复时间)[\s:：]*'
+        r'(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(AM|PM)?',
+        text,
+        re.IGNORECASE,
+    )
+    if m_clk:
+        hh = int(m_clk.group(1))
+        mm = int(m_clk.group(2))
+        ss = int(m_clk.group(3) or 0)
+        ampm = (m_clk.group(4) or '').upper()
+        if ampm == 'PM' and hh < 12:
+            hh += 12
+        elif ampm == 'AM' and hh == 12:
+            hh = 0
+        if 0 <= hh <= 23 and 0 <= mm <= 59 and 0 <= ss <= 59:
+            local_now = now.astimezone()
+            cand_local = local_now.replace(hour=hh, minute=mm, second=ss, microsecond=0)
+            if (cand_local - local_now).total_seconds() < -60:
+                cand_local += datetime.timedelta(days=1)
+            return _validate(cand_local.astimezone(datetime.timezone.utc), 'clock')
+
+    return None, ''
+
+
+def read_statusline_quota_reset(
+    hroot: pathlib.Path,
+    conv_id: str,
+    model_name: str = '',
+    now_utc: datetime.datetime | None = None,
+    max_wait_minutes: int = 360,
+) -> tuple[datetime.datetime | None, str]:
+    now = now_utc or datetime.datetime.now(datetime.timezone.utc)
+    max_sec = max(60, int(max_wait_minutes) * 60)
+    status_dir = cfg_path('quota', 'status_dir', hroot / 'logs' / 'watchdogs')
+    candidates = []
+    if conv_id:
+        candidates.append(status_dir / f'quota_{sanitize_conv_id(conv_id)}.json')
+    candidates.append(status_dir / 'quota_status.json')
+
+    for fp in candidates:
+        if not fp.is_file():
+            continue
+        try:
+            data = json.loads(fp.read_text(encoding='utf-8-sig'))
+        except Exception:
+            continue
+        if not isinstance(data, dict):
+            continue
+        updated_dt = parse_iso_utc(str(data.get('updated_at', '')))
+        if updated_dt and (now - updated_dt).total_seconds() > 21600:
+            continue
+        quota = data.get('quota')
+        if not isinstance(quota, dict) or not quota:
+            continue
+        ml = (model_name or str(data.get('model', ''))).lower()
+        is_3p = any(k in ml for k in ('claude', 'gpt', 'o1', 'o3', 'sonnet', 'opus'))
+        order = ['3p-5h', 'gemini-5h', '3p-weekly', 'gemini-weekly'] if is_3p else ['gemini-5h', '3p-5h', 'gemini-weekly', '3p-weekly']
+        # Prioritize exhausted buckets first, then preferred 5h bucket
+        ordered_keys = [k for k in order if k in quota] + [k for k in quota.keys() if k not in order]
+        exhausted = [
+            k for k in ordered_keys
+            if isinstance(quota.get(k), dict)
+            and not quota[k].get('disabled')
+            and isinstance(quota[k].get('remaining_fraction'), (int, float))
+            and float(quota[k]['remaining_fraction']) <= 0.001
+        ]
+        pick_keys = exhausted + [k for k in ordered_keys if k not in exhausted]
+        for k in pick_keys:
+            b = quota.get(k)
+            if not isinstance(b, dict) or b.get('disabled'):
+                continue
+            dt = parse_iso_utc(str(b.get('reset_time', '')))
+            if dt is None and isinstance(b.get('reset_in_seconds'), (int, float)) and updated_dt is not None:
+                dt = updated_dt + datetime.timedelta(seconds=int(b['reset_in_seconds']))
+            if dt is None:
+                continue
+            delta = (dt - now).total_seconds()
+            if delta < -60:
+                continue
+            if delta > max_sec:
+                return None, 'exceeds_max_wait'
+            if delta < 0:
+                dt = now
+            return dt, f'statusline:{k}'
+    return None, ''
+
+
+def quota_timer_path_for_conv(hroot: pathlib.Path, conv_id: str) -> pathlib.Path:
+    tdir = cfg_path('quota', 'timer_dir', hroot / 'tmp' / 'quota_timers')
+    name = f'{sanitize_conv_id(conv_id)}.json' if conv_id else 'default.json'
+    return tdir / name
+
+
+def write_quota_timer(
+    hroot: pathlib.Path,
+    conv_id: str,
+    target_pid: int,
+    reset_at: datetime.datetime | None,
+    source: str,
+    error_text: str,
+    resume_prompt: str,
+    buffer_seconds: int,
+) -> bool:
+    fp = quota_timer_path_for_conv(hroot, conv_id)
+    try:
+        fp.parent.mkdir(parents=True, exist_ok=True)
+        now_utc = datetime.datetime.now(datetime.timezone.utc)
+        payload = {
+            'timer_id': 'quota-' + now_utc.strftime('%Y%m%d_%H%M%S'),
+            'conversation_id': conv_id,
+            'target_pid': int(target_pid or 0),
+            'detected_at': now_utc.isoformat(),
+            'buffer_seconds': int(buffer_seconds),
+            'resume_prompt': resume_prompt,
+            'source': source,
+            'error_excerpt': str(error_text or '')[:300],
+            'status': 'scheduled' if reset_at is not None else 'pending_probe',
+        }
+        if reset_at is not None:
+            fire_at = reset_at + datetime.timedelta(seconds=int(buffer_seconds))
+            payload['reset_at'] = reset_at.astimezone(datetime.timezone.utc).isoformat()
+            payload['fire_at'] = fire_at.astimezone(datetime.timezone.utc).isoformat()
+        tmp = fp.with_suffix(fp.suffix + f'.tmp.{os.getpid()}')
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding='utf-8')
+        tmp.replace(fp)
+        return True
+    except Exception:
+        return False
+
+
 def handle_pre_invocation(payload: dict, ctx: dict, cstate: dict, hroot: pathlib.Path) -> dict:
     tokens = int(ctx.get('current_tokens', 0))
     cp_count = int(ctx.get('checkpoint_count', 0))
@@ -460,6 +739,45 @@ def handle_stop(payload: dict, ctx: dict, cstate: dict, hroot: pathlib.Path, cal
     term_reason = str(payload.get('terminationReason', ''))
     err_text = str(payload.get('error', ''))
     cont_active = bool(payload.get('continuationActive', False))
+    model_name = str(payload.get('modelName', ''))
+
+    # 0. 5-hour quota exhaustion pause on Stop -> schedule non-blocking reset_time + buffer resume timer
+    if QUOTA_RESUME_ENABLED and term_reason == 'ERROR' and bool(QUOTA_EXHAUSTED_RE.search(err_text)):
+        quota_key = f'quota:{cp_count}:{ctx.get("total_steps", 0)}'
+        if cstate.get('last_stop_quota_key') != quota_key:
+            cstate['last_stop_quota_key'] = quota_key
+            now_utc = datetime.datetime.now(datetime.timezone.utc)
+            reset_at, src_tag = parse_quota_reset_time(
+                err_text, now_utc=now_utc, max_wait_minutes=QUOTA_MAX_WAIT_MINUTES
+            )
+            if reset_at is None and src_tag != 'exceeds_max_wait':
+                reset_at, src_tag = read_statusline_quota_reset(
+                    hroot, conv_id=conv_id, model_name=model_name,
+                    now_utc=now_utc, max_wait_minutes=QUOTA_MAX_WAIT_MINUTES,
+                )
+            if src_tag == 'exceeds_max_wait':
+                trace_log(
+                    hroot,
+                    f'Stop quota exhausted (conv={conv_id}) but reset exceeds max_wait_minutes={QUOTA_MAX_WAIT_MINUTES}; skipping timer',
+                )
+            else:
+                src_label = f'stop_hook_{src_tag}' if src_tag else 'stop_hook_pending_probe'
+                ok = write_quota_timer(
+                    hroot,
+                    conv_id=conv_id,
+                    target_pid=target_pid,
+                    reset_at=reset_at,
+                    source=src_label,
+                    error_text=err_text,
+                    resume_prompt=QUOTA_RESUME_PROMPT,
+                    buffer_seconds=QUOTA_BUFFER_SECONDS,
+                )
+                trace_log(
+                    hroot,
+                    f'Stop quota exhausted (conv={conv_id} target_pid={target_pid} src={src_label} '
+                    f'reset_at={reset_at.isoformat() if reset_at else "pending_probe"}) -> write_quota_timer={ok}',
+                )
+        return {'decision': 'allow'}
 
     # 1. Terminal EOF error on Stop
     is_eof_stop = (term_reason == 'ERROR' and bool(EOF_RE.search(err_text)))

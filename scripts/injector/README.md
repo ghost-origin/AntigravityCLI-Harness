@@ -6,7 +6,8 @@
 
 | 文件 | 作用 |
 | :--- | :--- |
-| `send-console-input.ps1` | 调用 `FreeConsole`、`AttachConsole(pid)`、`CreateFileW("CONIN$")` 与 `WriteConsoleInputW` 向目标进程控制台写入 `KEY_EVENT_RECORD` 序列并附加回车。支持 `-TextBase64` 传递 UTF-8 Base64 文本，彻底规避 PowerShell 5.1 参数空格拆词与多语言字符转义问题；支持 `-AltKey` 发送原生 `LeftAlt+<Key>` 硬件键序列，兼容 `ReadConsoleInputW` 与 VT 输入模式，用于向处于队列状态的 `agy` 立即发送 `Alt+M`。每次注入结果追加记录到 `logs/send_console_input.log`，失败时返回非零退出码。 |
+| `send-console-input.ps1` | 调用 `FreeConsole`、`AttachConsole(pid)`、`CreateFileW("CONIN$")` 与 `WriteConsoleInputW` 向目标进程控制台写入 `KEY_EVENT_RECORD` 序列并附加回车。支持 `-TextBase64` 传递 UTF-8 Base64 文本，彻底规避 PowerShell 5.1 参数空格拆词与多语言字符转义问题；支持 `-AltKey` 发送原生 `LeftAlt+<Key>` 硬件键序列，兼容 `ReadConsoleInputW` 与 VT 输入模式，用于向处于队列状态的 `agy` 立即发送 `Alt+M`；支持 `-Escape` 发送 `Esc` 键关闭查询浮层。每次注入结果追加记录到 `logs/send_console_input.log`，失败时返回非零退出码。 |
+| `read-console-screen.ps1` | 调用 `FreeConsole`、`AttachConsole(pid)`、`CreateFileW("CONOUT$")` 与 `ReadConsoleOutputCharacterW` 直接从目标进程控制台文本缓冲区读取 Unicode 文本内容，全程纯文本零视觉方案，不抢占窗口焦点，供看门狗在 `/usage` 或 `/context` 探测后提取配额重置时间。 |
 
 ## 常用参数
 
