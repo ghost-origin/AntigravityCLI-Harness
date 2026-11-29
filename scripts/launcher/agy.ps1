@@ -58,7 +58,7 @@ function agy {
     }
     if (Test-Path $watchdogScript) {
         $watchdogArgLine = '-NoProfile -ExecutionPolicy Bypass -File "' + $watchdogScript + '" -WaitForNew -ParentPid ' + $PID
-        $watchdog = Start-Process -FilePath 'powershell.exe' -ArgumentList $watchdogArgLine -WindowStyle Hidden -PassThru
+        $watchdog = Start-Process -FilePath 'powershell.exe' -ArgumentList $watchdogArgLine -WorkingDirectory $GeminiHarnessRepo -WindowStyle Hidden -PassThru
     } else {
         Write-Warning ('agy-watchdog.ps1 not found at ' + $watchdogScript)
     }

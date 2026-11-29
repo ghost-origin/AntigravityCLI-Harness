@@ -439,6 +439,10 @@ def main():
     args = ap.parse_args()
 
     brain_dir = pathlib.Path(args.brain_dir) if args.brain_dir else tw.default_brain_dir()
+    try:
+        os.chdir(str(REPO_ROOT))
+    except OSError:
+        pass
     state = SidebarState(brain_dir, conv_id=args.conversation_id, enable_clipboard=not args.no_clipboard)
     server_ref = {}
     server = ThreadingServer((args.host, args.port), make_handler(state, server_ref))

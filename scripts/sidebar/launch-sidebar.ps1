@@ -248,7 +248,7 @@ if ($BrainDir) { $pyArgs += @('--brain-dir', "`"$BrainDir`"") }
 if ($ParentPid -gt 0) { $pyArgs += @('--parent-pid', $ParentPid) }
 if ($NoClipboard) { $pyArgs += '--no-clipboard' }
 
-Start-Process -FilePath $pyBin -ArgumentList ($pyArgs -join ' ') -WindowStyle Hidden | Out-Null
+Start-Process -FilePath $pyBin -ArgumentList ($pyArgs -join ' ') -WorkingDirectory $repoRoot -WindowStyle Hidden | Out-Null
 
 $stateObj = $null
 for ($i = 0; $i -lt 40; $i++) {
