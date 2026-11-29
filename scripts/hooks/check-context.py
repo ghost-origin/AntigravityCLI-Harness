@@ -11,6 +11,74 @@ WATCHDOG_HEARTBEAT_TTL_SECONDS = 45
 STALE_COMPACT_REQUEST_TTL_SECONDS = 600
 
 
+def sanitize_conv_id(conv_id: str) -> str:
+    if not conv_id:
+        return ''
+    return re.sub(r'[^0-9A-Za-z._-]+', '_', str(conv_id).strip())
+
+
+def find_ancestor_agy_pid(target_names=('agy.exe',)) -> int:
+    """Walk the Windows process tree upward from this process to find the hosting agy.exe PID."""
+    if os.name != 'nt':
+        return 0
+    try:
+        class PROCESSENTRY32W(ctypes.Structure):
+            _fields_ = [
+                ('dwSize', ctypes.c_uint32),
+                ('cntUsage', ctypes.c_uint32),
+                ('th32ProcessID', ctypes.c_uint32),
+                ('th32DefaultHeapID', ctypes.c_void_p),
+                ('th32ModuleID', ctypes.c_uint32),
+                ('cntThreads', ctypes.c_uint32),
+                ('th32ParentProcessID', ctypes.c_uint32),
+                ('pcPriClassBase', ctypes.c_long),
+                ('dwFlags', ctypes.c_uint32),
+                ('szExeFile', ctypes.c_wchar * 260),
+            ]
+
+        k32 = ctypes.WinDLL('kernel32', use_last_error=True)
+        k32.CreateToolhelp32Snapshot.argtypes = [ctypes.c_uint32, ctypes.c_uint32]
+        k32.CreateToolhelp32Snapshot.restype = ctypes.c_void_p
+        k32.Process32FirstW.argtypes = [ctypes.c_void_p, ctypes.POINTER(PROCESSENTRY32W)]
+        k32.Process32FirstW.restype = ctypes.c_int
+        k32.Process32NextW.argtypes = [ctypes.c_void_p, ctypes.POINTER(PROCESSENTRY32W)]
+        k32.Process32NextW.restype = ctypes.c_int
+        k32.CloseHandle.argtypes = [ctypes.c_void_p]
+        k32.CloseHandle.restype = ctypes.c_int
+
+        snap = k32.CreateToolhelp32Snapshot(0x00000002, 0)
+        if not snap or snap == ctypes.c_void_p(-1).value:
+            return 0
+        proc_map = {}
+        try:
+            pe = PROCESSENTRY32W()
+            pe.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+            if k32.Process32FirstW(snap, ctypes.byref(pe)):
+                while True:
+                    proc_map[int(pe.th32ProcessID)] = (int(pe.th32ParentProcessID), str(pe.szExeFile).lower())
+                    if not k32.Process32NextW(snap, ctypes.byref(pe)):
+                        break
+        finally:
+            k32.CloseHandle(snap)
+
+        targets = {str(t).lower() for t in target_names}
+        cur = os.getpid()
+        visited = set()
+        for _ in range(16):
+            if cur in visited or cur not in proc_map:
+                break
+            visited.add(cur)
+            ppid, name = proc_map[cur]
+            if cur != os.getpid() and name in targets:
+                return cur
+            if ppid <= 0 or ppid == cur:
+                break
+            cur = ppid
+    except Exception:
+        pass
+    return 0
+
+
 def _pid_alive_status(pid: int) -> str:
     """Return 'alive', 'dead', or 'access_denied' (exists across sandbox boundary)."""
     if pid <= 0:
@@ -72,6 +140,104 @@ def check_watchdog_alive(pid_info: dict, now: datetime.datetime) -> tuple:
         if start_age > 86400:
             return False, pid, f'legacy_pid_too_old_{int(start_age)}s'
     return (status == 'alive'), pid, ('ok_legacy' if status == 'alive' else 'sandbox_unverified_legacy')
+
+
+def resolve_watchdog_for_conv(
+    hroot: pathlib.Path,
+    cfg: dict,
+    now: datetime.datetime,
+    conv_id: str = '',
+    caller_agy_pid: int = 0,
+) -> dict:
+    """Resolve live watchdog(s) and hosting agy.exe PID for a conversation across multi-tab sessions."""
+    pid_p = pathlib.Path(cfg.get('watchdog', {}).get('pid_file', '') or (hroot / 'logs' / 'watchdog.pid'))
+    reg_dir = pathlib.Path(cfg.get('watchdog', {}).get('registry_dir', '') or (hroot / 'logs' / 'watchdogs'))
+
+    live_entries = []
+    seen_pids = set()
+    if reg_dir.is_dir():
+        for p in sorted(reg_dir.glob('wd_*.json')):
+            info = load_json_safe(p)
+            if not info:
+                continue
+            alive, wpid, st = check_watchdog_alive(info, now)
+            if alive and wpid not in seen_pids:
+                seen_pids.add(wpid)
+                info['_wd_pid'] = wpid
+                info['_wd_status'] = st
+                live_entries.append(info)
+
+    legacy_info = load_json_safe(pid_p)
+    legacy_alive, legacy_pid, legacy_status = check_watchdog_alive(legacy_info, now)
+    if legacy_alive and legacy_pid not in seen_pids:
+        seen_pids.add(legacy_pid)
+        legacy_info['_wd_pid'] = legacy_pid
+        legacy_info['_wd_status'] = legacy_status
+        live_entries.append(legacy_info)
+
+    bound_agy_pid = 0
+    if conv_id and reg_dir.is_dir():
+        bpath = reg_dir / f'conv_{sanitize_conv_id(conv_id)}.json'
+        binfo = load_json_safe(bpath)
+        try:
+            bpid = int(binfo.get('agy_pid', 0) or 0)
+        except (TypeError, ValueError):
+            bpid = 0
+        if bpid > 0 and _pid_alive_status(bpid) != 'dead':
+            bound_agy_pid = bpid
+
+    effective_agy_pid = caller_agy_pid if caller_agy_pid > 0 else bound_agy_pid
+    matched = None
+    match_status = 'no_pid_file'
+
+    if live_entries:
+        # 1. Exact conversation_id match
+        if conv_id:
+            for e in live_entries:
+                if str(e.get('conversation_id', '')) == conv_id:
+                    matched = e
+                    match_status = 'ok_conv_match'
+                    break
+        # 2. Exact agy_pid match (handles newly started / switched conversations before first log line)
+        if not matched and effective_agy_pid > 0:
+            for e in live_entries:
+                try:
+                    e_agy = int(e.get('agy_pid', 0) or 0)
+                except (TypeError, ValueError):
+                    e_agy = 0
+                if e_agy > 0 and e_agy == effective_agy_pid:
+                    matched = e
+                    match_status = 'ok_pid_match'
+                    break
+        # 3. Unbound watchdog (e.g. brand-new tab or legacy single-session watchdog without conversation_id)
+        if not matched:
+            unbound = [e for e in live_entries if not str(e.get('conversation_id', '')).strip()]
+            if unbound:
+                matched = unbound[0]
+                match_status = 'ok_unbound' if len(live_entries) > 1 else str(matched.get('_wd_status', 'ok'))
+            else:
+                match_status = 'other_conversation_only'
+    else:
+        match_status = legacy_status
+
+    matched_agy_pid = 0
+    if matched:
+        try:
+            matched_agy_pid = int(matched.get('agy_pid', 0) or 0)
+        except (TypeError, ValueError):
+            matched_agy_pid = 0
+    target_agy_pid = effective_agy_pid or matched_agy_pid
+
+    return {
+        'present': matched is not None,
+        'for_conversation': matched is not None,
+        'any_live': len(live_entries) > 0,
+        'active_count': len(live_entries),
+        'watchdog_pid': int(matched['_wd_pid']) if matched else (legacy_pid if not live_entries else 0),
+        'watchdog_agy_pid': matched_agy_pid,
+        'target_agy_pid': target_agy_pid,
+        'status': match_status,
+    }
 
 EOF_RE = re.compile(r'unexpected\s+eof|stream\s+reading\s+error|\beof\b|stream\s+closed', re.IGNORECASE)
 DEFAULT_HARNESS_ROOT = str(pathlib.Path(__file__).resolve().parent.parent.parent)
@@ -225,11 +391,23 @@ def analyze_context(
     hroot = pathlib.Path(harness_root)
     cfg = _load_cfg(harness_root)
     state_p = pathlib.Path(cfg.get('compact', {}).get('state_file', '') or (hroot / 'logs' / 'auto_compact_state.json'))
-    pid_p = pathlib.Path(cfg.get('watchdog', {}).get('pid_file', '') or (hroot / 'logs' / 'watchdog.pid'))
     eof_sig_path = pathlib.Path(cfg.get('watchdog', {}).get('eof_signal_file', '') or (hroot / 'tmp' / 'eof_signal.json'))
+    eof_sig_dir = pathlib.Path(cfg.get('watchdog', {}).get('eof_signal_dir', '') or (hroot / 'tmp' / 'eof_signals'))
 
     state = load_json_safe(state_p)
-    last_req_dt = parse_iso(state.get('last_compact_at', ''))
+    last_compact_ts = ''
+    convs_state = state.get('conversations')
+    if isinstance(convs_state, dict):
+        if conv_id and isinstance(convs_state.get(conv_id), dict):
+            last_compact_ts = str(convs_state[conv_id].get('last_compact_at', ''))
+        elif not conv_id:
+            last_compact_ts = str(state.get('last_compact_at', ''))
+    else:
+        state_conv = str(state.get('last_conversation_id', ''))
+        if not conv_id or not state_conv or state_conv == conv_id:
+            last_compact_ts = str(state.get('last_compact_at', ''))
+
+    last_req_dt = parse_iso(last_compact_ts)
     cooldown_rem = 0
     if last_req_dt:
         elapsed = int((now - last_req_dt.astimezone(datetime.timezone.utc)).total_seconds())
@@ -238,22 +416,34 @@ def analyze_context(
     if secs_since_cp is not None and secs_since_cp < cooldown_seconds:
         cooldown_rem = max(cooldown_rem, cooldown_seconds - secs_since_cp)
 
-    pid_info = load_json_safe(pid_p)
-    watchdog_present, watchdog_pid, watchdog_status = check_watchdog_alive(pid_info, now)
+    caller_agy_pid = find_ancestor_agy_pid()
+    wd_info = resolve_watchdog_for_conv(hroot, cfg, now, conv_id=conv_id, caller_agy_pid=caller_agy_pid)
+    watchdog_present = bool(wd_info['present'])
+    watchdog_pid = int(wd_info['watchdog_pid'])
+    watchdog_status = str(wd_info['status'])
 
-    # Check watchdog-written transient EOF signal
-    eof_sig = load_json_safe(eof_sig_path)
+    # Check watchdog-written transient EOF signal (per-conversation dir first, then strictly matched legacy file)
+    eof_candidates = []
+    if conv_id:
+        eof_candidates.append(eof_sig_dir / f'{sanitize_conv_id(conv_id)}.json')
+    eof_candidates.append(eof_sig_path)
+
     watchdog_eof_active = False
     watchdog_eof_id = ''
-    if eof_sig:
-        sig_conv = eof_sig.get('conversation_id', '')
+    for eof_p in eof_candidates:
+        eof_sig = load_json_safe(eof_p)
+        if not eof_sig:
+            continue
+        sig_conv = str(eof_sig.get('conversation_id', ''))
         sig_dt = parse_iso(eof_sig.get('detected_at', ''))
-        if (not sig_conv or sig_conv == conv_id) and sig_dt:
+        conv_ok = (sig_conv == conv_id) if (conv_id and sig_conv) else (not sig_conv and wd_info['active_count'] <= 1)
+        if conv_ok and sig_dt:
             is_after_cp = (dt_cp is None) or (sig_dt.astimezone(datetime.timezone.utc) > dt_cp.astimezone(datetime.timezone.utc))
             age_sec = (now - sig_dt.astimezone(datetime.timezone.utc)).total_seconds()
             if is_after_cp and age_sec <= 600:
                 watchdog_eof_active = True
                 watchdog_eof_id = str(eof_sig.get('signal_id') or eof_sig.get('detected_at'))
+                break
 
     eof_detected = (eof_errors_since_cp > 0) or watchdog_eof_active
     eof_action = 'none'
@@ -327,7 +517,12 @@ def analyze_context(
         'eof_action': eof_action,
         'cooldown_remaining_seconds': cooldown_rem,
         'watchdog_heartbeat_present': watchdog_present,
+        'watchdog_for_conversation': bool(wd_info['for_conversation']),
+        'watchdog_any_live': bool(wd_info['any_live']),
+        'active_watchdogs_count': int(wd_info['active_count']),
         'watchdog_pid': watchdog_pid,
+        'watchdog_agy_pid': int(wd_info['watchdog_agy_pid']),
+        'target_agy_pid': int(wd_info['target_agy_pid']),
         'watchdog_status': watchdog_status,
         'thresholds': {
             'warn_tokens': warn_tokens,

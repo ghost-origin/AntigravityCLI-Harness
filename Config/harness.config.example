@@ -31,7 +31,9 @@ wt_exe =
 script = ${REPO_ROOT}/scripts/watchdog/agy-watchdog.ps1
 out_log = ${REPO_ROOT}/logs/agy_watchdog.log
 pid_file = ${REPO_ROOT}/logs/watchdog.pid
+registry_dir = ${REPO_ROOT}/logs/watchdogs
 eof_signal_file = ${REPO_ROOT}/tmp/eof_signal.json
+eof_signal_dir = ${REPO_ROOT}/tmp/eof_signals
 
 [hooks]
 check_context_script = ${REPO_ROOT}/scripts/hooks/check-context.py
@@ -44,6 +46,7 @@ request_script = ${REPO_ROOT}/scripts/compact/request-compact.ps1
 worker_script = ${REPO_ROOT}/scripts/compact/auto-compact-worker.ps1
 injector_script = ${REPO_ROOT}/scripts/injector/send-console-input.ps1
 request_file = ${REPO_ROOT}/tmp/compact_request.json
+request_dir = ${REPO_ROOT}/tmp/compact_requests
 out_log = ${REPO_ROOT}/logs/auto_compact.log
 state_file = ${REPO_ROOT}/logs/auto_compact_state.json
 

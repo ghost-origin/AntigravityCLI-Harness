@@ -5,7 +5,9 @@ param(
     [string]$LogFile = '',
     [int]$EnterCount = 1,
     [int]$CharDelayMs = 0,
-    [int]$EnterDelayMs = 180
+    [int]$EnterDelayMs = 180,
+    [string]$AltKey = '',
+    [int]$AltDelayMs = 150
 )
 
 $ErrorActionPreference = 'Continue'
@@ -13,8 +15,17 @@ $ErrorActionPreference = 'Continue'
 if ($TextBase64) {
     $Text = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($TextBase64))
 }
-if (-not $Text -and $EnterCount -le 0) {
-    Write-Error 'Either -Text, -TextBase64, or -EnterCount > 0 must be provided.'
+$altChar = [char]0
+if ($AltKey) {
+    $trimmedAlt = $AltKey.Trim()
+    if ($trimmedAlt.Length -ne 1) {
+        Write-Error '-AltKey must be a single character (for example "m").'
+        exit 1
+    }
+    $altChar = $trimmedAlt[0]
+}
+if (-not $Text -and $EnterCount -le 0 -and $altChar -eq [char]0) {
+    Write-Error 'Either -Text, -TextBase64, -EnterCount > 0, or -AltKey must be provided.'
     exit 1
 }
 
@@ -49,6 +60,9 @@ public class ConsoleInject {
     [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
     public static extern bool WriteConsoleInputW(IntPtr hConsoleInput, INPUT_RECORD[] lpBuffer, uint nLength, out uint lpNumberOfEventsWritten);
 
+    [DllImport("user32.dll")]
+    public static extern uint MapVirtualKeyW(uint uCode, uint uMapType);
+
     [StructLayout(LayoutKind.Explicit, CharSet = CharSet.Unicode)]
     public struct INPUT_RECORD {
         [FieldOffset(0)] public ushort EventType;
@@ -77,7 +91,39 @@ public class ConsoleInject {
         return r;
     }
 
-    public static bool Send(uint pid, string text, int enterCount, int charDelayMs, int enterDelayMs) {
+    static INPUT_RECORD MakeRaw(bool down, ushort vk, ushort scan, char ch, uint ctrlState) {
+        INPUT_RECORD r = new INPUT_RECORD();
+        r.EventType = 1;
+        r.KeyEvent.bKeyDown = down ? 1 : 0;
+        r.KeyEvent.wRepeatCount = 1;
+        r.KeyEvent.wVirtualKeyCode = vk;
+        r.KeyEvent.wVirtualScanCode = scan;
+        r.KeyEvent.UnicodeChar = ch;
+        r.KeyEvent.dwControlKeyState = ctrlState;
+        return r;
+    }
+
+    static bool WriteAltCombo(IntPtr handle, char altKey) {
+        char lower = char.ToLowerInvariant(altKey);
+        char upper = char.ToUpperInvariant(altKey);
+        ushort vk = (upper >= 'A' && upper <= 'Z') || (upper >= '0' && upper <= '9') ? (ushort)upper : (ushort)0;
+        ushort scan = 0;
+        if (vk != 0) {
+            try { scan = (ushort)MapVirtualKeyW(vk, 0); } catch { scan = 0; }
+            if (scan == 0 && vk == 0x4D) scan = 0x32;
+        }
+        const uint LEFT_ALT_PRESSED = 0x0002;
+        INPUT_RECORD[] seq = new INPUT_RECORD[] {
+            MakeRaw(true,  0x12, 0x38, '\0',  LEFT_ALT_PRESSED),
+            MakeRaw(true,  vk,   scan, lower, LEFT_ALT_PRESSED),
+            MakeRaw(false, vk,   scan, lower, LEFT_ALT_PRESSED),
+            MakeRaw(false, 0x12, 0x38, '\0',  0)
+        };
+        uint written;
+        return WriteConsoleInputW(handle, seq, (uint)seq.Length, out written);
+    }
+
+    public static bool Send(uint pid, string text, int enterCount, int charDelayMs, int enterDelayMs, char altKey, int altDelayMs) {
         LastStage = 0;
         LastError = 0;
         FreeConsole();
@@ -95,30 +141,37 @@ public class ConsoleInject {
         }
         bool ok = true;
         uint written;
-        if (charDelayMs <= 0 && enterCount <= 1) {
-            List<INPUT_RECORD> records = new List<INPUT_RECORD>();
-            foreach (char c in text) {
-                records.Add(Make(c, true));
-                records.Add(Make(c, false));
+        bool hadPriorInput = (text.Length > 0 || enterCount > 0);
+        if (hadPriorInput) {
+            if (charDelayMs <= 0 && enterCount <= 1) {
+                List<INPUT_RECORD> records = new List<INPUT_RECORD>();
+                foreach (char c in text) {
+                    records.Add(Make(c, true));
+                    records.Add(Make(c, false));
+                }
+                if (enterCount == 1) {
+                    records.Add(Make('\r', true));
+                    records.Add(Make('\r', false));
+                }
+                ok = WriteConsoleInputW(handle, records.ToArray(), (uint)records.Count, out written);
             }
-            if (enterCount == 1) {
-                records.Add(Make('\r', true));
-                records.Add(Make('\r', false));
+            else {
+                foreach (char c in text) {
+                    INPUT_RECORD[] pair = new INPUT_RECORD[] { Make(c, true), Make(c, false) };
+                    ok = WriteConsoleInputW(handle, pair, 2, out written);
+                    if (!ok) break;
+                    if (charDelayMs > 0) System.Threading.Thread.Sleep(charDelayMs);
+                }
+                for (int i = 0; ok && i < enterCount; i++) {
+                    if (enterDelayMs > 0) System.Threading.Thread.Sleep(enterDelayMs);
+                    INPUT_RECORD[] cr = new INPUT_RECORD[] { Make('\r', true), Make('\r', false) };
+                    ok = WriteConsoleInputW(handle, cr, 2, out written);
+                }
             }
-            ok = WriteConsoleInputW(handle, records.ToArray(), (uint)records.Count, out written);
         }
-        else {
-            foreach (char c in text) {
-                INPUT_RECORD[] pair = new INPUT_RECORD[] { Make(c, true), Make(c, false) };
-                ok = WriteConsoleInputW(handle, pair, 2, out written);
-                if (!ok) break;
-                if (charDelayMs > 0) System.Threading.Thread.Sleep(charDelayMs);
-            }
-            for (int i = 0; ok && i < enterCount; i++) {
-                if (enterDelayMs > 0) System.Threading.Thread.Sleep(enterDelayMs);
-                INPUT_RECORD[] cr = new INPUT_RECORD[] { Make('\r', true), Make('\r', false) };
-                ok = WriteConsoleInputW(handle, cr, 2, out written);
-            }
+        if (ok && altKey != '\0') {
+            if (hadPriorInput && altDelayMs > 0) System.Threading.Thread.Sleep(altDelayMs);
+            ok = WriteAltCombo(handle, altKey);
         }
         if (!ok) {
             LastStage = 3;
@@ -131,12 +184,19 @@ public class ConsoleInject {
 }
 "@
 
-$result = [ConsoleInject]::Send([uint32]$ProcessId, $Text, $EnterCount, $CharDelayMs, $EnterDelayMs)
+$result = [ConsoleInject]::Send([uint32]$ProcessId, $Text, $EnterCount, $CharDelayMs, $EnterDelayMs, $altChar, $AltDelayMs)
+$altLabel = if ($altChar -ne [char]0) { [string]$altChar } else { '' }
 $line = (Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + ' pid=' + $ProcessId + ' ok=' + $result +
     ' stage=' + [ConsoleInject]::LastStage + ' err=' + [ConsoleInject]::LastError +
-    ' enters=' + $EnterCount + ' text=' + $Text
+    ' enters=' + $EnterCount + ' alt=' + $altLabel + ' text=' + $Text
 $dir = Split-Path $LogFile -Parent
-if (-not (Test-Path $dir)) {
-    New-Item -ItemType Directory -Path $dir -Force | Out-Null
+try {
+    if (-not (Test-Path $dir)) {
+        New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    }
+    Add-Content -Path $LogFile -Value $line -Encoding UTF8 -ErrorAction Stop
+} catch {}
+if (-not $result) {
+    exit 1
 }
-Add-Content -Path $LogFile -Value $line -Encoding UTF8
+exit 0

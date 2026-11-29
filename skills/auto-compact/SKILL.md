@@ -51,7 +51,7 @@ python <REPO_PATH>\scripts\hooks\check-context.py --conversation-id <conversatio
 
 1. **先落盘检查点**：确保所有文件已落盘并更新进度/规划文件（如 `scratch/STATE.md` 或 `scratch/BREAKDOWN_PLAN.md`）。
 2. **选择下发通道**：
-   - **优先通道 A（Watchdog 在线，零提权）**：若 `watchdog_heartbeat_present == true`，用 `write_file` 写入 `<REPO_PATH>\tmp\compact_request.json`（含 `request_id`、`conversation_id`、`command: "/compact"`、`resume_prompt`、`delay_seconds: 2`、`enter_count: 1`、`created_at`）。
+   - **优先通道 A（Watchdog 在线，零提权）**：若 `watchdog_heartbeat_present == true`，用 `write_file` 写入按会话隔离的 `<REPO_PATH>\tmp\compact_requests\<conversation_id>.json`（含 `request_id`、`conversation_id`、`command: "/compact"`、`resume_prompt`、`delay_seconds: 2`、`enter_count: 1`、`created_at`；若 `check-context.py` 返回了 `target_agy_pid > 0`，也可一并写入 `target_pid`；旧版 `<REPO_PATH>\tmp\compact_request.json` 仍兼容但必须带准确 `conversation_id`）。
    - **通道 B（独立触发脚本）**：若 watchdog 未运行，以异步后台方式（`run_command` 设 `WaitMsBeforeAsync: 500`）调用：
      ```powershell
      powershell.exe -NoProfile -ExecutionPolicy Bypass -File <REPO_PATH>\scripts\compact\request-compact.ps1 -ConversationId <conversation_id> -CurrentTokens <tokens> -Reason "<reason>" -Mode direct -Wait -DelaySeconds 2 -EnterCount 1
