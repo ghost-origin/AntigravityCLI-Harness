@@ -15,6 +15,10 @@ param(
 $ErrorActionPreference = 'Continue'
 $scriptsRoot = Split-Path $PSScriptRoot -Parent
 $repoRoot = Split-Path $scriptsRoot -Parent
+try {
+    Set-Location -LiteralPath $repoRoot
+    [System.IO.Directory]::SetCurrentDirectory($repoRoot)
+} catch {}
 $cfgLoader = Join-Path $repoRoot 'Config\load-config.ps1'
 $harnessCfg = @{}
 if (Test-Path $cfgLoader) {

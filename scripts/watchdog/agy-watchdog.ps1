@@ -22,8 +22,11 @@ param(
 $ErrorActionPreference = 'Continue'
 $scriptsRoot = Split-Path $PSScriptRoot -Parent
 $repoRoot = Split-Path $scriptsRoot -Parent
-# Release any inherited workspace CWD immediately so user folders can never be locked by watchdog
-try { Set-Location -LiteralPath $repoRoot } catch {}
+# Release any inherited workspace CWD at both PowerShell and Win32 kernel level so user folders are never locked
+try {
+    Set-Location -LiteralPath $repoRoot
+    [System.IO.Directory]::SetCurrentDirectory($repoRoot)
+} catch {}
 $cfgLoader = Join-Path $repoRoot 'Config\load-config.ps1'
 $harnessCfg = @{}
 if (Test-Path $cfgLoader) {
