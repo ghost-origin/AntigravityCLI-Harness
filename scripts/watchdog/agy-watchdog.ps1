@@ -5,16 +5,23 @@ param(
     [int]$MaxContinues = 10,
     [int]$CooldownSeconds = 30,
     [string]$LogDir = '',
+    [string]$WatchedLogPath = '',
     [string]$OutLog = '',
     [string]$CompactRequestFile = '',
+    [string]$CompactRequestDir = '',
     [string]$CompactStateFile = '',
     [string]$CompactOutLog = '',
     [string]$PidFile = '',
+    [string]$RegistryDir = '',
     [string]$EofSignalFile = '',
+    [string]$EofSignalDir = '',
     [string]$PythonExe = '',
+    [string]$ConversationId = '',
     [int]$EofCompactTokens = 150000,
     [int]$CompactCooldownSeconds = 120,
     [int]$ParentPid = 0,
+    [int]$TargetProcessId = 0,
+    [string]$TargetProcessName = 'agy',
     [int]$RequestTtlSeconds = 600,
     [switch]$DryRun
 )
@@ -49,6 +56,9 @@ if (-not $OutLog) {
 if (-not $CompactRequestFile) {
     $CompactRequestFile = CfgVal 'compact' 'request_file' (Join-Path $repoRoot 'tmp\compact_request.json')
 }
+if (-not $CompactRequestDir) {
+    $CompactRequestDir = CfgVal 'compact' 'request_dir' (Join-Path $repoRoot 'tmp\compact_requests')
+}
 if (-not $CompactStateFile) {
     $CompactStateFile = CfgVal 'compact' 'state_file' (Join-Path $repoRoot 'logs\auto_compact_state.json')
 }
@@ -58,13 +68,107 @@ if (-not $CompactOutLog) {
 if (-not $EofSignalFile) {
     $EofSignalFile = CfgVal 'watchdog' 'eof_signal_file' (Join-Path $repoRoot 'tmp\eof_signal.json')
 }
+if (-not $EofSignalDir) {
+    $EofSignalDir = CfgVal 'watchdog' 'eof_signal_dir' (Join-Path $repoRoot 'tmp\eof_signals')
+}
 if (-not $PidFile) {
     $PidFile = CfgVal 'watchdog' 'pid_file' (Join-Path $repoRoot 'logs\watchdog.pid')
 }
-if (-not (Test-Path $LogDir)) {
+if (-not $RegistryDir) {
+    $RegistryDir = CfgVal 'watchdog' 'registry_dir' (Join-Path $repoRoot 'logs\watchdogs')
+}
+if (-not $WatchedLogPath -and -not (Test-Path $LogDir)) {
     Write-Output ((Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + ' log dir not found: ' + $LogDir)
     exit 1
 }
+
+$procHelperCode = @'
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+
+public static class AgyProcHelper {
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    public struct PROCESSENTRY32W {
+        public uint dwSize;
+        public uint cntUsage;
+        public uint th32ProcessID;
+        public IntPtr th32DefaultHeapID;
+        public uint th32ModuleID;
+        public uint cntThreads;
+        public uint th32ParentProcessID;
+        public int pcPriClassBase;
+        public uint dwFlags;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)]
+        public string szExeFile;
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern IntPtr CreateToolhelp32Snapshot(uint dwFlags, uint th32ProcessID);
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern bool Process32FirstW(IntPtr hSnapshot, ref PROCESSENTRY32W lppe);
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern bool Process32NextW(IntPtr hSnapshot, ref PROCESSENTRY32W lppe);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool CloseHandle(IntPtr hObject);
+
+    public static int FindDescendantByName(int ancestorPid, string targetExeName) {
+        if (ancestorPid <= 0 || string.IsNullOrEmpty(targetExeName)) return 0;
+        var children = new Dictionary<int, List<int>>();
+        var names = new Dictionary<int, string>();
+        IntPtr snap = CreateToolhelp32Snapshot(2, 0);
+        if (snap == IntPtr.Zero || snap == (IntPtr)(-1)) return 0;
+        try {
+            PROCESSENTRY32W pe = new PROCESSENTRY32W();
+            pe.dwSize = (uint)Marshal.SizeOf(typeof(PROCESSENTRY32W));
+            if (Process32FirstW(snap, ref pe)) {
+                do {
+                    int pid = (int)pe.th32ProcessID;
+                    int ppid = (int)pe.th32ParentProcessID;
+                    names[pid] = pe.szExeFile ?? "";
+                    if (!children.ContainsKey(ppid)) children[ppid] = new List<int>();
+                    children[ppid].Add(pid);
+                } while (Process32NextW(snap, ref pe));
+            }
+        } finally {
+            CloseHandle(snap);
+        }
+
+        var q = new Queue<int>();
+        var visited = new HashSet<int>();
+        q.Enqueue(ancestorPid);
+        visited.Add(ancestorPid);
+        while (q.Count > 0) {
+            int cur = q.Dequeue();
+            List<int> kids;
+            if (!children.TryGetValue(cur, out kids)) continue;
+            foreach (int k in kids) {
+                if (visited.Contains(k)) continue;
+                visited.Add(k);
+                string nm;
+                if (names.TryGetValue(k, out nm) && nm.Equals(targetExeName, StringComparison.OrdinalIgnoreCase)) {
+                    return k;
+                }
+                q.Enqueue(k);
+            }
+        }
+        return 0;
+    }
+}
+'@
+if (-not ('AgyProcHelper' -as [type])) {
+    try { Add-Type -TypeDefinition $procHelperCode -ErrorAction SilentlyContinue } catch {}
+}
+
+function Sanitize-ConvId([string]$cid) {
+    if (-not $cid) { return '' }
+    return ($cid.Trim() -replace '[^0-9A-Za-z._-]+', '_')
+}
+
+$script:myAgyPid = $TargetProcessId
+$script:myConvId = $ConversationId
+$script:targetExeName = if ($TargetProcessName -match '\.exe$') { $TargetProcessName } else { $TargetProcessName + '.exe' }
+$script:targetProcShort = $TargetProcessName -replace '\.exe$', ''
 
 $eofBreakdownPrompt = 'EOF recovery: break down the remaining task into smaller pieces, run a brief planning pass, and write a concise Markdown plan file (e.g. scratch/BREAKDOWN_PLAN.md) before continuing.'
 $eofCompactResumePrompt = 'EOF recovery: context has been compacted. Now break down the remaining task into smaller pieces, run a brief planning pass, and write a concise Markdown plan file (e.g. scratch/BREAKDOWN_PLAN.md) before continuing.'
@@ -81,29 +185,35 @@ function Resolve-PythonExe {
     return ''
 }
 
-function Get-ContextSnapshot {
+function Get-ContextSnapshot([string]$convId = '') {
     $chk = Join-Path $scriptsRoot 'hooks\check-context.py'
     $pyBin = Resolve-PythonExe
     if (-not (Test-Path $chk) -or -not $pyBin) { return $null }
     try {
-        $raw = & $pyBin $chk --harness-root $repoRoot --eof-compact-tokens $EofCompactTokens 2>$null
+        $chkArgs = @($chk, '--harness-root', $repoRoot, '--eof-compact-tokens', $EofCompactTokens)
+        if ($convId) { $chkArgs += @('--conversation-id', $convId) }
+        $raw = & $pyBin @chkArgs 2>$null
         if ($raw) { return ($raw | ConvertFrom-Json) }
     } catch {}
     return $null
 }
 
-function Dispatch-CompactWorker([switch]$IsAlreadyIdle) {
+function Dispatch-CompactWorker([string]$RequestFilePath, [int]$ExplicitTargetPid = 0, [switch]$IsAlreadyIdle) {
     $worker = Join-Path $scriptsRoot 'compact\auto-compact-worker.ps1'
     if (-not (Test-Path $worker)) {
         Write-WatchLog 'auto-compact-worker.ps1 not found'
         return
     }
+    $rf = if ($RequestFilePath) { $RequestFilePath } else { $CompactRequestFile }
     $wArgStr = '-NoProfile -ExecutionPolicy Bypass -File "' + $worker + '"' +
-        ' -RequestFile "' + $CompactRequestFile + '"' +
+        ' -RequestFile "' + $rf + '"' +
         ' -LogDir "' + $LogDir + '"' +
         ' -OutLog "' + $CompactOutLog + '"' +
         ' -StateFile "' + $CompactStateFile + '"' +
+        ' -RegistryDir "' + $RegistryDir + '"' +
+        ' -TargetProcessName "' + $script:targetProcShort + '"' +
         ' -CooldownSeconds ' + $CompactCooldownSeconds
+    if ($ExplicitTargetPid -gt 0) { $wArgStr += (' -TargetProcessId ' + $ExplicitTargetPid) }
     if ($IsAlreadyIdle) { $wArgStr += ' -AlreadyIdle' }
     if ($DryRun) { $wArgStr += ' -DryRun' }
     Start-Process -FilePath 'powershell.exe' -ArgumentList $wArgStr -WindowStyle Hidden | Out-Null
@@ -124,28 +234,140 @@ function Test-ParentAlive {
     return [bool](Get-Process -Id $ParentPid -ErrorAction SilentlyContinue)
 }
 
+function Get-OtherLiveWatchdogs {
+    $res = @()
+    if (-not $RegistryDir -or -not (Test-Path $RegistryDir)) { return $res }
+    $nowUtc = [DateTimeOffset]::UtcNow
+    foreach ($f in (Get-ChildItem -Path $RegistryDir -Filter 'wd_*.json' -File -ErrorAction SilentlyContinue)) {
+        try {
+            $info = Get-Content -Path $f.FullName -Raw -Encoding UTF8 | ConvertFrom-Json
+            if (-not $info -or -not $info.pid) { continue }
+            $wpid = [int]$info.pid
+            if ($wpid -eq $PID) { continue }
+            if (-not (Get-Process -Id $wpid -ErrorAction SilentlyContinue)) {
+                Remove-Item -Path $f.FullName -Force -ErrorAction SilentlyContinue
+                continue
+            }
+            if ($info.heartbeat_at) {
+                $hb = [DateTimeOffset]::Parse([string]$info.heartbeat_at)
+                if (($nowUtc - $hb.ToUniversalTime()).TotalSeconds -gt 60) { continue }
+            }
+            $res += $info
+        } catch {}
+    }
+    return $res
+}
+
+function Update-MyAgyPid {
+    if ($TargetProcessId -gt 0) {
+        $script:myAgyPid = $TargetProcessId
+        return $false
+    }
+    if ($ParentPid -le 0) { return $false }
+    if ($script:myAgyPid -gt 0 -and (Get-Process -Id $script:myAgyPid -ErrorAction SilentlyContinue)) {
+        return $false
+    }
+    $found = 0
+    if ('AgyProcHelper' -as [type]) {
+        try { $found = [AgyProcHelper]::FindDescendantByName($ParentPid, $script:targetExeName) } catch { $found = 0 }
+    }
+    if ($found -gt 0 -and $found -ne $script:myAgyPid) {
+        $script:myAgyPid = $found
+        Write-WatchLog ('bound to target pid=' + $found + ' (parent=' + $ParentPid + ' proc=' + $script:targetExeName + ')')
+        return $true
+    }
+    return $false
+}
+
+function Extract-ConversationIdFromLine([string]$line) {
+    if (-not $line) { return '' }
+    if ($line -match 'Stream completed for ([^,\s]+), clearing ResponsePending') {
+        return $Matches[1]
+    }
+    if ($line -match '(?:Resuming conversation|Streaming conversation|Starting conversation update stream for|Continuing last-used conversation[^:]*:|Forwarding user message to conversation|Sending user message to conversation|Created (?:new )?conversation|Switching to conversation|Full redraw completed .* for conversation)\s+([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})') {
+        return $Matches[1]
+    }
+    return ''
+}
+
+function Sync-ConvFromHookBindings {
+    if ($script:myAgyPid -le 0 -or -not $RegistryDir -or -not (Test-Path $RegistryDir)) { return $false }
+    $bestConv = ''
+    $bestTs = [DateTimeOffset]::MinValue
+    $nowUtc = [DateTimeOffset]::UtcNow
+    foreach ($f in (Get-ChildItem -Path $RegistryDir -Filter 'conv_*.json' -File -ErrorAction SilentlyContinue)) {
+        try {
+            $b = Get-Content -Path $f.FullName -Raw -Encoding UTF8 | ConvertFrom-Json
+            if (-not $b -or -not $b.agy_pid -or ([int]$b.agy_pid -ne $script:myAgyPid)) { continue }
+            $ts = if ($b.updated_at) { [DateTimeOffset]::Parse([string]$b.updated_at) } else { [DateTimeOffset]::new($f.LastWriteTimeUtc) }
+            if (($nowUtc - $ts.ToUniversalTime()).TotalHours -gt 6) { continue }
+            if ($ts -gt $bestTs -and $b.conversation_id) {
+                $bestTs = $ts
+                $bestConv = [string]$b.conversation_id
+            }
+        } catch {}
+    }
+    if ($bestConv -and $bestConv -ne $script:myConvId) {
+        $script:myConvId = $bestConv
+        Write-WatchLog ('synced conversation from hook binding: ' + $bestConv + ' (agy_pid=' + $script:myAgyPid + ')')
+        return $true
+    }
+    return $false
+}
+
+Update-MyAgyPid | Out-Null
+
 $latest = $null
-if ($WaitForNew) {
-    $start = (Get-Date).AddSeconds(-3)
+if ($WatchedLogPath -and (Test-Path $WatchedLogPath)) {
+    $latest = Get-Item -LiteralPath $WatchedLogPath
+}
+elseif ($WaitForNew) {
+    $start = (Get-Date).AddSeconds(-4)
     Write-WatchLog ('waiting for a new log after ' + $start.ToString('yyyy-MM-dd HH:mm:ss'))
     while (-not $latest) {
         if (-not (Test-ParentAlive)) {
             Write-WatchLog ('parent pid ' + $ParentPid + ' exited while waiting for log; stopping watchdog')
             exit 0
         }
-        $latest = Get-ChildItem $LogDir -Filter 'cli-*.log' -File |
-            Where-Object { $_.CreationTime -ge $start } |
-            Sort-Object CreationTime -Descending |
-            Select-Object -First 1
+        Update-MyAgyPid | Out-Null
+        $claimed = @{}
+        foreach ($ow in (Get-OtherLiveWatchdogs)) {
+            if ($ow.watched_log) { $claimed[([string]$ow.watched_log).ToLowerInvariant()] = $true }
+        }
+        $cands = @(Get-ChildItem $LogDir -Filter 'cli-*.log' -File -ErrorAction SilentlyContinue |
+            Where-Object { ($_.CreationTime -ge $start) -and (-not $claimed.ContainsKey($_.FullName.ToLowerInvariant())) })
+        if ($cands.Count -eq 1) {
+            $latest = $cands[0]
+        }
+        elseif ($cands.Count -gt 1) {
+            if ($script:myAgyPid -gt 0) {
+                try {
+                    $agyStart = (Get-Process -Id $script:myAgyPid -ErrorAction Stop).StartTime
+                    $latest = $cands | Sort-Object { [Math]::Abs(($_.CreationTime - $agyStart).TotalMilliseconds) } | Select-Object -First 1
+                } catch {}
+            }
+            if (-not $latest) {
+                $latest = $cands | Sort-Object CreationTime -Descending | Select-Object -First 1
+            }
+        }
         if (-not $latest) {
-            Start-Sleep -Milliseconds 500
+            Start-Sleep -Milliseconds 400
         }
     }
 }
 else {
-    $latest = Get-ChildItem $LogDir -Filter 'cli-*.log' -File |
-        Sort-Object LastWriteTime -Descending |
-        Select-Object -First 1
+    $claimed = @{}
+    foreach ($ow in (Get-OtherLiveWatchdogs)) {
+        if ($ow.watched_log) { $claimed[([string]$ow.watched_log).ToLowerInvariant()] = $true }
+    }
+    $cands = @(Get-ChildItem $LogDir -Filter 'cli-*.log' -File -ErrorAction SilentlyContinue |
+        Where-Object { -not $claimed.ContainsKey($_.FullName.ToLowerInvariant()) } |
+        Sort-Object LastWriteTime -Descending)
+    if ($cands.Count -gt 0) { $latest = $cands[0] }
+    else {
+        $latest = Get-ChildItem $LogDir -Filter 'cli-*.log' -File -ErrorAction SilentlyContinue |
+            Sort-Object LastWriteTime -Descending | Select-Object -First 1
+    }
 }
 
 if (-not $latest) {
@@ -158,83 +380,214 @@ if (-not $PidFile) {
 }
 $script:watchdogStartedAt = [DateTimeOffset]::UtcNow.ToString('o')
 $script:lastHeartbeatAt = [DateTimeOffset]::MinValue
+$script:wdRegFile = Join-Path $RegistryDir ('wd_' + $PID + '.json')
 
 function Write-PidHeartbeat([string]$watchedLog) {
-    $pdir = Split-Path $PidFile -Parent
-    if (-not (Test-Path $pdir)) { New-Item -ItemType Directory -Path $pdir -Force | Out-Null }
     $nowUtc = [DateTimeOffset]::UtcNow
     $info = [ordered]@{
         pid                  = $PID
         parent_pid           = $ParentPid
+        agy_pid              = $script:myAgyPid
+        conversation_id      = $script:myConvId
         started_at           = $script:watchdogStartedAt
         heartbeat_at         = $nowUtc.ToString('o')
         watched_log          = $watchedLog
+        compact_request_dir  = $CompactRequestDir
         compact_request_file = $CompactRequestFile
     }
+    $jsonText = $info | ConvertTo-Json
+    if ($RegistryDir) {
+        if (-not (Test-Path $RegistryDir)) { New-Item -ItemType Directory -Path $RegistryDir -Force | Out-Null }
+        $tmpReg = $script:wdRegFile + '.tmp.' + $PID
+        Set-Content -Path $tmpReg -Value $jsonText -Encoding UTF8
+        Move-Item -Path $tmpReg -Destination $script:wdRegFile -Force
+    }
+    $pdir = Split-Path $PidFile -Parent
+    if (-not (Test-Path $pdir)) { New-Item -ItemType Directory -Path $pdir -Force | Out-Null }
     $tmpPid = $PidFile + '.tmp.' + $PID
-    $info | ConvertTo-Json | Set-Content -Path $tmpPid -Encoding UTF8
+    Set-Content -Path $tmpPid -Value $jsonText -Encoding UTF8
     Move-Item -Path $tmpPid -Destination $PidFile -Force
     $script:lastHeartbeatAt = $nowUtc
 }
 
-Write-WatchLog ('watching ' + $latest.FullName)
-Write-PidHeartbeat $latest.FullName
+function Test-IsNonRuntimeNoiseLine([string]$line) {
+    if (-not $line) { return $true }
+    if ($line -match '\b(runner|llm_monitor|cli_setting_manager|path_ripgrep|aicode_fallback|quota_manager|cache|file_watcher|monitoring|telemetry|errorreport)\.go:\d+\]') {
+        return $true
+    }
+    if ($line -match '\bMonitor\s+\S+\s+(FINISHED|SKIPPED|STARTED)\b') { return $true }
+    if ($line -match 'play\.googleapis\.com/log|oauth2\.googleapis\.com') { return $true }
+    return $false
+}
+
+function Test-IsTerminalFailureLine([string]$line) {
+    if (-not $line -or (Test-IsNonRuntimeNoiseLine $line)) { return $false }
+    if ($line -match '\binput_loop\.go:\d+\]|HandleUserInput called with text:') { return $false }
+    if ($line -match '^I\d{4}\s' -and ($line -notmatch '\b(run|executor|cascade|conversation_manager|server|agent|stream)\w*\.go:\d+\]')) {
+        return $false
+    }
+    return ($line -match '(?i)\b(agent executor error|network issue connecting|Agent execution terminated|retry limit (reached|exceeded)|exceeded retry limit|too many retries|max retries (reached|exceeded)|giving up after \d+|giving up\b.*\b(retry|retries|attempt|attempts|error|fail|failed))')
+}
 
 $currentAttempt = 0
-foreach ($line in Get-Content $latest.FullName) {
-    if ($line -match 'Run: attempt (\d+) failed') {
-        $currentAttempt = [int]$Matches[1]
+try {
+    $fsInit = [System.IO.File]::Open($latest.FullName, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+    try {
+        $srInit = New-Object System.IO.StreamReader($fsInit)
+        while (-not $srInit.EndOfStream) {
+            $initLine = $srInit.ReadLine()
+            if ($initLine -match '\binput_loop\.go:\d+\]|HandleUserInput called with text:') { continue }
+            if (Test-IsNonRuntimeNoiseLine $initLine) { continue }
+            if ($initLine -match 'Run: attempt (\d+) failed') {
+                $currentAttempt = [int]$Matches[1]
+            }
+            $initConv = Extract-ConversationIdFromLine $initLine
+            if ($initConv) { $script:myConvId = $initConv }
+        }
     }
-}
+    finally { $fsInit.Dispose() }
+} catch {}
+
+Sync-ConvFromHookBindings | Out-Null
+Write-WatchLog ('watching ' + $latest.FullName + ' conv=' + $script:myConvId + ' agy_pid=' + $script:myAgyPid)
+Write-PidHeartbeat $latest.FullName
 Write-WatchLog ('current attempt: ' + $currentAttempt + '/' + $Threshold)
 
 $continues = 0
 $done = $false
 $eofSeenThisTurn = $false
 $eofTokensAtDetect = 0
-$lastDispatchedReqId = ''
+$script:dispatchedReqIds = @{}
 
-function Test-CompactRequestExpired([object]$reqObj, [string]$filePath) {
+function Get-RequestAgeSeconds([object]$reqObj, [string]$filePath) {
     $nowUtc = [DateTimeOffset]::UtcNow
     $tsStr = ''
     if ($reqObj.stopped_at) { $tsStr = [string]$reqObj.stopped_at }
     elseif ($reqObj.created_at) { $tsStr = [string]$reqObj.created_at }
-    $ageSec = $null
     if ($tsStr) {
         try {
             $dt = [DateTimeOffset]::Parse($tsStr)
-            $ageSec = ($nowUtc - $dt.ToUniversalTime()).TotalSeconds
+            return ($nowUtc - $dt.ToUniversalTime()).TotalSeconds
         } catch {}
     }
-    if ($null -eq $ageSec) {
-        try {
-            $ageSec = ($nowUtc.UtcDateTime - (Get-Item $filePath).LastWriteTimeUtc).TotalSeconds
-        } catch { $ageSec = 0 }
-    }
-    return ($ageSec -gt $RequestTtlSeconds)
+    try {
+        return ($nowUtc.UtcDateTime - (Get-Item $filePath).LastWriteTimeUtc).TotalSeconds
+    } catch { return 0 }
 }
 
-function Test-AndDispatchReadyCompact {
-    if (-not (Test-Path $CompactRequestFile)) { return }
-    try {
-        $raw = Get-Content -Path $CompactRequestFile -Raw -Encoding UTF8 -ErrorAction Stop
-        if (-not $raw) { return }
-        $reqObj = $raw | ConvertFrom-Json
-        if (Test-CompactRequestExpired $reqObj $CompactRequestFile) {
-            $rid = if ($reqObj.request_id) { [string]$reqObj.request_id } else { 'unknown' }
-            Remove-Item -Path $CompactRequestFile -Force -ErrorAction SilentlyContinue
-            Write-WatchLog ('discarded expired compact_request.json (req=' + $rid + ' ttl=' + $RequestTtlSeconds + 's)')
-            return
+function Test-CompactRequestExpired([object]$reqObj, [string]$filePath) {
+    return ((Get-RequestAgeSeconds $reqObj $filePath) -gt $RequestTtlSeconds)
+}
+
+function Resolve-RequestDispatch([object]$reqObj, [string]$filePath, [switch]$IncludePendingForOwner) {
+    $no = @{ dispatch = $false; target_pid = 0; mode = '' }
+    $isReady = ($reqObj.dispatch_ready -eq $true)
+    if (-not $isReady -and -not $IncludePendingForOwner) { return $no }
+
+    $reqTargetPid = 0
+    if ($reqObj.target_pid) { try { $reqTargetPid = [int]$reqObj.target_pid } catch { $reqTargetPid = 0 } }
+    $reqConvId = if ($reqObj.conversation_id) { [string]$reqObj.conversation_id } else { '' }
+    $others = @(Get-OtherLiveWatchdogs)
+
+    # Case 1: Request carries an explicit target_pid (stamped by hook or watchdog)
+    if ($reqTargetPid -gt 0) {
+        if ($script:myAgyPid -gt 0) {
+            if ($reqTargetPid -eq $script:myAgyPid) {
+                return @{ dispatch = $true; target_pid = $script:myAgyPid; mode = 'pid_owner' }
+            }
+            # Another tab owns this target_pid; only rescue if orphaned (>3s ready) and target is alive
+            if ($isReady -and ((Get-RequestAgeSeconds $reqObj $filePath) -ge 3)) {
+                $claimedByOther = $false
+                foreach ($ow in $others) {
+                    if (($ow.agy_pid -and [int]$ow.agy_pid -eq $reqTargetPid) -or ($reqConvId -and [string]$ow.conversation_id -eq $reqConvId)) {
+                        $claimedByOther = $true; break
+                    }
+                }
+                if (-not $claimedByOther) {
+                    $tp = Get-Process -Id $reqTargetPid -ErrorAction SilentlyContinue
+                    if ($tp -and ($DryRun -or $tp.ProcessName -ieq $script:targetProcShort)) {
+                        return @{ dispatch = $true; target_pid = $reqTargetPid; mode = 'orphan_rescue' }
+                    }
+                }
+            }
+            return $no
         }
-        if ($reqObj.dispatch_ready -eq $true) {
-            $rid = if ($reqObj.request_id) { [string]$reqObj.request_id } else { 'ready' }
-            if ($rid -ne $script:lastDispatchedReqId) {
-                $script:lastDispatchedReqId = $rid
-                Write-WatchLog ('dispatch_ready compact request detected (req=' + $rid + '); dispatching worker')
-                Dispatch-CompactWorker -IsAlreadyIdle
+        if ($ParentPid -gt 0) { return $no }
+        $claimedByOther = $false
+        foreach ($ow in $others) {
+            if ($ow.agy_pid -and [int]$ow.agy_pid -eq $reqTargetPid) { $claimedByOther = $true; break }
+        }
+        if (-not $claimedByOther) {
+            return @{ dispatch = $true; target_pid = $reqTargetPid; mode = 'standalone_pid' }
+        }
+        return $no
+    }
+
+    # Case 2: Request carries conversation_id without target_pid
+    if ($reqConvId) {
+        if ($script:myConvId) {
+            if ($reqConvId -eq $script:myConvId) {
+                return @{ dispatch = $true; target_pid = $script:myAgyPid; mode = 'conv_owner' }
+            }
+            return $no
+        }
+        # Standalone legacy test mode (ParentPid == 0 and no conversation bound yet)
+        if ($ParentPid -le 0) {
+            $claimedByOther = $false
+            foreach ($ow in $others) {
+                if ([string]$ow.conversation_id -eq $reqConvId) { $claimedByOther = $true; break }
+            }
+            if (-not $claimedByOther) {
+                return @{ dispatch = $true; target_pid = $script:myAgyPid; mode = 'standalone_conv' }
             }
         }
-    } catch {}
+        return $no
+    }
+
+    # Case 3: Unaddressed legacy request (no target_pid and no conversation_id): sole watchdog only
+    if ($others.Count -eq 0) {
+        return @{ dispatch = $true; target_pid = $script:myAgyPid; mode = 'sole_legacy' }
+    }
+    return $no
+}
+
+function Test-AndDispatchReadyCompact([switch]$IncludePendingForOwner) {
+    $candidates = @()
+    if ($CompactRequestDir -and (Test-Path $CompactRequestDir)) {
+        foreach ($f in (Get-ChildItem -Path $CompactRequestDir -Filter '*.json' -File -ErrorAction SilentlyContinue)) {
+            if ($f.Name -notmatch '\.processing\.|\.tmp\.') { $candidates += $f.FullName }
+        }
+    }
+    if ($CompactRequestFile -and (Test-Path $CompactRequestFile)) {
+        $normLegacy = $CompactRequestFile.ToLowerInvariant()
+        $dup = $false
+        foreach ($c in $candidates) { if ($c.ToLowerInvariant() -eq $normLegacy) { $dup = $true; break } }
+        if (-not $dup) { $candidates += $CompactRequestFile }
+    }
+
+    foreach ($reqPath in $candidates) {
+        if (-not (Test-Path $reqPath)) { continue }
+        try {
+            $raw = Get-Content -Path $reqPath -Raw -Encoding UTF8 -ErrorAction Stop
+            if (-not $raw) { continue }
+            $reqObj = $raw | ConvertFrom-Json
+            if (Test-CompactRequestExpired $reqObj $reqPath) {
+                $rid = if ($reqObj.request_id) { [string]$reqObj.request_id } else { 'unknown' }
+                Remove-Item -Path $reqPath -Force -ErrorAction SilentlyContinue
+                Write-WatchLog ('discarded expired request ' + (Split-Path $reqPath -Leaf) + ' (req=' + $rid + ' ttl=' + $RequestTtlSeconds + 's)')
+                continue
+            }
+            $dec = Resolve-RequestDispatch -reqObj $reqObj -filePath $reqPath -IncludePendingForOwner:$IncludePendingForOwner
+            if ($dec.dispatch) {
+                $rid = if ($reqObj.request_id) { [string]$reqObj.request_id } else { (Split-Path $reqPath -Leaf) }
+                if (-not $script:dispatchedReqIds.ContainsKey($rid)) {
+                    $script:dispatchedReqIds[$rid] = [DateTimeOffset]::UtcNow
+                    Write-WatchLog ('dispatching compact request ' + (Split-Path $reqPath -Leaf) + ' (req=' + $rid + ' mode=' + $dec.mode + ' target_pid=' + $dec.target_pid + ')')
+                    Dispatch-CompactWorker -RequestFilePath $reqPath -ExplicitTargetPid ([int]$dec.target_pid) -IsAlreadyIdle
+                }
+            }
+        } catch {}
+    }
 }
 
 $logOffset = (Get-Item $latest.FullName).Length
@@ -242,16 +595,17 @@ $lineCarry = ''
 
 try {
 while ($true) {
-    # 0. Exit cleanly if parent shell vanished, and refresh PID heartbeat every 10s
+    # 0. Exit cleanly if parent shell vanished; refresh target PID, conversation binding, and heartbeat
     if (-not (Test-ParentAlive)) {
         Write-WatchLog ('parent pid ' + $ParentPid + ' exited; stopping watchdog')
         break
     }
-    if (([DateTimeOffset]::UtcNow - $script:lastHeartbeatAt).TotalSeconds -ge 10) {
+    $idChanged = (Update-MyAgyPid) -or (Sync-ConvFromHookBindings)
+    if ($idChanged -or (([DateTimeOffset]::UtcNow - $script:lastHeartbeatAt).TotalSeconds -ge 10)) {
         try { Write-PidHeartbeat $latest.FullName } catch {}
     }
 
-    # 1. Check dispatch_ready compact_request.json stamped by Stop hook (independent of cli log format)
+    # 1. Check dispatch_ready compact requests strictly owned by this watchdog
     Test-AndDispatchReadyCompact
 
     # 2. Non-blocking tail of cli-*.log
@@ -287,11 +641,6 @@ while ($true) {
     foreach ($line in $newLines) {
     $trigger = $false
 
-    if ($line -match 'TASK_DONE') {
-        $done = $true
-        Write-WatchLog 'done marker seen'
-    }
-
     if ($line -match 'HandleUserInput called with text: "([^"]*)"') {
         $uText = $Matches[1]
         if ($uText -eq '/compact') {
@@ -303,58 +652,87 @@ while ($true) {
             $done = $false
             $eofSeenThisTurn = $false
         }
+        continue
+    }
+
+    if (Test-IsNonRuntimeNoiseLine $line) {
+        continue
+    }
+
+    $lineConv = Extract-ConversationIdFromLine $line
+    if ($lineConv -and $lineConv -ne $script:myConvId) {
+        $script:myConvId = $lineConv
+        Write-WatchLog ('bound to conversation ' + $lineConv + ' (agy_pid=' + $script:myAgyPid + ')')
+        try { Write-PidHeartbeat $latest.FullName } catch {}
+    }
+
+    if ($line -match 'TASK_DONE') {
+        $done = $true
+        Write-WatchLog 'done marker seen'
     }
 
     # Detect genuine agent stream EOF (excluding play.googleapis.com/log and quota noise)
     if (($line -match 'stream reading error.*EOF|Run: attempt \d+ failed.*EOF') -and ($line -notmatch 'play\.googleapis\.com/log|quota')) {
         if (-not $eofSeenThisTurn) {
             $eofSeenThisTurn = $true
-            $snap = Get-ContextSnapshot
+            Sync-ConvFromHookBindings | Out-Null
+            $othersOnEof = @(Get-OtherLiveWatchdogs)
+            $snap = $null
+            if ($script:myConvId -or $othersOnEof.Count -eq 0) {
+                $snap = Get-ContextSnapshot -convId $script:myConvId
+            }
+            else {
+                Write-WatchLog 'stream EOF detected without bound conversation_id in multi-tab mode; skipping blind transcript lookup'
+            }
             $tok = if ($snap -and $snap.ok) { [int]$snap.current_tokens } else { 0 }
-            $cid = if ($snap -and $snap.ok) { [string]$snap.conversation_id } else { '' }
+            $cid = if ($script:myConvId) { $script:myConvId } elseif ($snap -and $snap.ok) { [string]$snap.conversation_id } else { '' }
             $cd  = if ($snap -and $snap.ok) { [int]$snap.cooldown_remaining_seconds } else { 0 }
             $eofTokensAtDetect = $tok
-            Write-WatchLog ('stream EOF detected; tokens=' + $tok + ' threshold=' + $EofCompactTokens + ' cooldown=' + $cd)
+            Write-WatchLog ('stream EOF detected; conv=' + $cid + ' agy_pid=' + $script:myAgyPid + ' tokens=' + $tok + ' threshold=' + $EofCompactTokens + ' cooldown=' + $cd)
 
-            $sigDir = Split-Path $EofSignalFile -Parent
-            if (-not (Test-Path $sigDir)) { New-Item -ItemType Directory -Path $sigDir -Force | Out-Null }
-            $sigObj = [ordered]@{
-                signal_id       = 'eof-' + (Get-Date -Format 'yyyyMMdd_HHmmss') + '-' + (Get-Random -Minimum 100 -Maximum 999)
-                conversation_id = $cid
-                current_tokens  = $tok
-                action          = if ($tok -ge $EofCompactTokens) { 'compact_then_breakdown' } else { 'breakdown_only' }
-                source          = 'watchdog'
-                detected_at     = [DateTimeOffset]::UtcNow.ToString('o')
-            }
-            $sigObj | ConvertTo-Json | Set-Content -Path $EofSignalFile -Encoding UTF8
-
-            if ($tok -ge $EofCompactTokens -and $cd -eq 0 -and -not (Test-Path $CompactRequestFile)) {
-                $rDir = Split-Path $CompactRequestFile -Parent
-                if (-not (Test-Path $rDir)) { New-Item -ItemType Directory -Path $rDir -Force | Out-Null }
-                $reqPayload = [ordered]@{
-                    request_id      = 'eofcmp-' + (Get-Date -Format 'yyyyMMdd_HHmmss') + '-' + (Get-Random -Minimum 1000 -Maximum 9999)
+            if ($cid -or $othersOnEof.Count -eq 0) {
+                $sigTarget = if ($cid -and $EofSignalDir) { Join-Path $EofSignalDir ((Sanitize-ConvId $cid) + '.json') } else { $EofSignalFile }
+                $sigDir = Split-Path $sigTarget -Parent
+                if (-not (Test-Path $sigDir)) { New-Item -ItemType Directory -Path $sigDir -Force | Out-Null }
+                $sigObj = [ordered]@{
+                    signal_id       = 'eof-' + (Get-Date -Format 'yyyyMMdd_HHmmss') + '-' + (Get-Random -Minimum 100 -Maximum 999)
                     conversation_id = $cid
-                    command         = '/compact'
-                    resume_prompt   = $eofCompactResumePrompt
-                    reason          = ('watchdog stream EOF with tokens=' + $tok)
+                    target_pid      = $script:myAgyPid
                     current_tokens  = $tok
-                    delay_seconds   = 2
-                    enter_count     = 1
-                    char_delay_ms   = 0
-                    created_at      = [DateTimeOffset]::UtcNow.ToString('o')
+                    action          = if ($tok -ge $EofCompactTokens) { 'compact_then_breakdown' } else { 'breakdown_only' }
+                    source          = 'watchdog'
+                    detected_at     = [DateTimeOffset]::UtcNow.ToString('o')
                 }
-                $reqPayload | ConvertTo-Json -Depth 4 | Set-Content -Path $CompactRequestFile -Encoding UTF8
-                Write-WatchLog ('queued EOF compact+breakdown request: ' + $CompactRequestFile)
+                $sigObj | ConvertTo-Json | Set-Content -Path $sigTarget -Encoding UTF8
+
+                $reqTarget = if ($cid -and $CompactRequestDir) { Join-Path $CompactRequestDir ((Sanitize-ConvId $cid) + '.json') } else { $CompactRequestFile }
+                if ($tok -ge $EofCompactTokens -and $cd -eq 0 -and -not (Test-Path $reqTarget)) {
+                    $rDir = Split-Path $reqTarget -Parent
+                    if (-not (Test-Path $rDir)) { New-Item -ItemType Directory -Path $rDir -Force | Out-Null }
+                    $reqPayload = [ordered]@{
+                        request_id      = 'eofcmp-' + (Get-Date -Format 'yyyyMMdd_HHmmss') + '-' + (Get-Random -Minimum 1000 -Maximum 9999)
+                        conversation_id = $cid
+                        log_file        = $latest.FullName
+                        command         = '/compact'
+                        resume_prompt   = $eofCompactResumePrompt
+                        reason          = ('watchdog stream EOF with tokens=' + $tok)
+                        current_tokens  = $tok
+                        delay_seconds   = 2
+                        enter_count     = 1
+                        char_delay_ms   = 0
+                        created_at      = [DateTimeOffset]::UtcNow.ToString('o')
+                    }
+                    if ($script:myAgyPid -gt 0) { $reqPayload['target_pid'] = $script:myAgyPid }
+                    $reqPayload | ConvertTo-Json -Depth 4 | Set-Content -Path $reqTarget -Encoding UTF8
+                    Write-WatchLog ('queued EOF compact+breakdown request: ' + $reqTarget + ' (target_pid=' + $script:myAgyPid + ')')
+                }
             }
         }
     }
 
-    if ($line -match 'Stream completed for .*, clearing ResponsePending') {
+    if ($line -match 'Stream completed for ([^,\s]+), clearing ResponsePending') {
         $eofSeenThisTurn = $false
-        if (Test-Path $CompactRequestFile) {
-            Write-WatchLog ('turn idle and compact request found; dispatching worker for ' + $CompactRequestFile)
-            Dispatch-CompactWorker -IsAlreadyIdle
-        }
+        Test-AndDispatchReadyCompact -IncludePendingForOwner
     }
 
     if ($line -match 'Run: attempt (\d+) failed') {
@@ -364,18 +742,19 @@ while ($true) {
             $trigger = $true
         }
     }
-    elseif ($line -match 'agent executor error|network issue connecting|Agent execution terminated|retry limit|too many retries|giving up') {
+    elseif (Test-IsTerminalFailureLine $line) {
         Write-WatchLog ('terminal failure: ' + $line)
         $trigger = $true
     }
 
     if ($trigger -and -not $done) {
+        $ownReqPath = if ($script:myConvId -and $CompactRequestDir) { Join-Path $CompactRequestDir ((Sanitize-ConvId $script:myConvId) + '.json') } else { $CompactRequestFile }
         if ($continues -ge $MaxContinues) {
             Write-WatchLog ('max auto-continues reached: ' + $continues)
         }
-        elseif ($eofSeenThisTurn -and $eofTokensAtDetect -ge $EofCompactTokens -and (Test-Path $CompactRequestFile)) {
+        elseif ($eofSeenThisTurn -and $eofTokensAtDetect -ge $EofCompactTokens -and (Test-Path $ownReqPath)) {
             Write-WatchLog ('terminal failure after EOF (>=150k); dispatching compact+breakdown worker instead of plain continue')
-            Dispatch-CompactWorker -IsAlreadyIdle
+            Test-AndDispatchReadyCompact -IncludePendingForOwner
             $continues = $continues + 1
             $eofSeenThisTurn = $false
             $currentAttempt = 0
@@ -383,24 +762,36 @@ while ($true) {
         }
         else {
             $promptToSend = if ($eofSeenThisTurn) { $eofBreakdownPrompt } else { $Prompt }
-            $target = Get-Process agy -ErrorAction SilentlyContinue |
-                Sort-Object StartTime -Descending |
-                Select-Object -First 1
-            if (-not $target) {
-                Write-WatchLog 'no agy process found'
+            Update-MyAgyPid | Out-Null
+            $injectPid = 0
+            if ($script:myAgyPid -gt 0 -and (Get-Process -Id $script:myAgyPid -ErrorAction SilentlyContinue)) {
+                $injectPid = $script:myAgyPid
+            }
+            elseif ($ParentPid -le 0) {
+                $allTargets = @(Get-Process -Name $script:targetProcShort -ErrorAction SilentlyContinue)
+                if ($allTargets.Count -eq 1) {
+                    $injectPid = [int]$allTargets[0].Id
+                }
+                elseif ($allTargets.Count -gt 1) {
+                    Write-WatchLog ('ambiguous target processes (' + $allTargets.Count + '); refusing blind auto-continue injection')
+                }
+            }
+
+            if ($injectPid -le 0) {
+                Write-WatchLog ('no verified target process found (parent=' + $ParentPid + ' agy_pid=' + $script:myAgyPid + ')')
             }
             elseif ($DryRun) {
-                Write-WatchLog ('dry-run: would send prompt to pid ' + $target.Id + ' text="' + $promptToSend + '"')
+                Write-WatchLog ('dry-run: would send prompt to pid ' + $injectPid + ' text="' + $promptToSend + '"')
                 $continues = $continues + 1
             }
             else {
                 $helper = Join-Path $scriptsRoot 'injector\send-console-input.ps1'
                 if (Test-Path $helper) {
                     $b64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($promptToSend))
-                    $argLine = '-NoProfile -ExecutionPolicy Bypass -File "' + $helper + '" -ProcessId ' + $target.Id + ' -TextBase64 "' + $b64 + '"'
+                    $argLine = '-NoProfile -ExecutionPolicy Bypass -File "' + $helper + '" -ProcessId ' + $injectPid + ' -TextBase64 "' + $b64 + '"'
                     Start-Process -FilePath 'powershell.exe' -ArgumentList $argLine -WindowStyle Hidden -Wait
                     $continues = $continues + 1
-                    Write-WatchLog ('sent prompt to pid ' + $target.Id + ' count=' + $continues + ' eof_mode=' + $eofSeenThisTurn)
+                    Write-WatchLog ('sent prompt to pid ' + $injectPid + ' count=' + $continues + ' eof_mode=' + $eofSeenThisTurn)
                 }
                 else {
                     Write-WatchLog 'send-console-input.ps1 not found'
@@ -418,6 +809,9 @@ while ($true) {
 }
 }
 finally {
+    if ($script:wdRegFile -and (Test-Path $script:wdRegFile)) {
+        Remove-Item -Path $script:wdRegFile -Force -ErrorAction SilentlyContinue
+    }
     if (Test-Path $PidFile) {
         try {
             $cur = Get-Content -Path $PidFile -Raw -Encoding UTF8 | ConvertFrom-Json

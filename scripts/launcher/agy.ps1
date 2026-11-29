@@ -45,24 +45,6 @@ function agy {
         return
     }
 
-    $watchdog = $null
-    $watchdogScript = if (Get-Command Get-HarnessConfigValue -ErrorAction SilentlyContinue) {
-        Get-HarnessConfigValue -Config $cfg -Section 'watchdog' -Key 'script' -Default (Join-Path $GeminiHarnessScripts 'watchdog\agy-watchdog.ps1')
-    } else {
-        Join-Path $GeminiHarnessScripts 'watchdog\agy-watchdog.ps1'
-    }
-    $watchdogPidFile = if (Get-Command Get-HarnessConfigValue -ErrorAction SilentlyContinue) {
-        Get-HarnessConfigValue -Config $cfg -Section 'watchdog' -Key 'pid_file' -Default (Join-Path $GeminiHarnessRepo 'logs\watchdog.pid')
-    } else {
-        Join-Path $GeminiHarnessRepo 'logs\watchdog.pid'
-    }
-    if (Test-Path $watchdogScript) {
-        $watchdogArgLine = '-NoProfile -ExecutionPolicy Bypass -File "' + $watchdogScript + '" -WaitForNew -ParentPid ' + $PID
-        $watchdog = Start-Process -FilePath 'powershell.exe' -ArgumentList $watchdogArgLine -WorkingDirectory $GeminiHarnessRepo -WindowStyle Hidden -PassThru
-    } else {
-        Write-Warning ('agy-watchdog.ps1 not found at ' + $watchdogScript)
-    }
-
     $resumeConvId = ''
     for ($i = 0; $i -lt $args.Count; $i++) {
         $tok = [string]$args[$i]
@@ -76,6 +58,32 @@ function agy {
     }
     if ($resumeConvId -and $resumeConvId.Length -ge 8) {
         try { $Host.UI.RawUI.WindowTitle = 'agy [' + $resumeConvId.Substring(0, 8) + ']' } catch {}
+    }
+
+    $watchdog = $null
+    $watchdogScript = if (Get-Command Get-HarnessConfigValue -ErrorAction SilentlyContinue) {
+        Get-HarnessConfigValue -Config $cfg -Section 'watchdog' -Key 'script' -Default (Join-Path $GeminiHarnessScripts 'watchdog\agy-watchdog.ps1')
+    } else {
+        Join-Path $GeminiHarnessScripts 'watchdog\agy-watchdog.ps1'
+    }
+    $watchdogPidFile = if (Get-Command Get-HarnessConfigValue -ErrorAction SilentlyContinue) {
+        Get-HarnessConfigValue -Config $cfg -Section 'watchdog' -Key 'pid_file' -Default (Join-Path $GeminiHarnessRepo 'logs\watchdog.pid')
+    } else {
+        Join-Path $GeminiHarnessRepo 'logs\watchdog.pid'
+    }
+    $watchdogRegDir = if (Get-Command Get-HarnessConfigValue -ErrorAction SilentlyContinue) {
+        Get-HarnessConfigValue -Config $cfg -Section 'watchdog' -Key 'registry_dir' -Default (Join-Path $GeminiHarnessRepo 'logs\watchdogs')
+    } else {
+        Join-Path $GeminiHarnessRepo 'logs\watchdogs'
+    }
+    if (Test-Path $watchdogScript) {
+        $watchdogArgLine = '-NoProfile -ExecutionPolicy Bypass -File "' + $watchdogScript + '" -WaitForNew -ParentPid ' + $PID
+        if ($resumeConvId) {
+            $watchdogArgLine += (' -ConversationId "' + $resumeConvId + '"')
+        }
+        $watchdog = Start-Process -FilePath 'powershell.exe' -ArgumentList $watchdogArgLine -WorkingDirectory $GeminiHarnessRepo -WindowStyle Hidden -PassThru
+    } else {
+        Write-Warning ('agy-watchdog.ps1 not found at ' + $watchdogScript)
     }
 
     $sidebarOwned = $false
@@ -115,6 +123,10 @@ function agy {
         }
         if ($watchdog) {
             Stop-Process -Id $watchdog.Id -Force -ErrorAction SilentlyContinue
+            if ($watchdogRegDir) {
+                $wdRegFile = Join-Path $watchdogRegDir ('wd_' + $watchdog.Id + '.json')
+                if (Test-Path $wdRegFile) { Remove-Item -Path $wdRegFile -Force -ErrorAction SilentlyContinue }
+            }
             if ($watchdogPidFile -and (Test-Path $watchdogPidFile)) {
                 try {
                     $curPidObj = Get-Content -Path $watchdogPidFile -Raw -Encoding UTF8 | ConvertFrom-Json
