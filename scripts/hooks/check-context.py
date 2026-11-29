@@ -1,10 +1,77 @@
 import argparse
+import ctypes
 import datetime
 import json
 import os
 import pathlib
 import re
 import sys
+
+WATCHDOG_HEARTBEAT_TTL_SECONDS = 45
+STALE_COMPACT_REQUEST_TTL_SECONDS = 600
+
+
+def _pid_alive_status(pid: int) -> str:
+    """Return 'alive', 'dead', or 'access_denied' (exists across sandbox boundary)."""
+    if pid <= 0:
+        return 'dead'
+    if os.name == 'nt':
+        k32 = ctypes.WinDLL('kernel32', use_last_error=True)
+        k32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+        k32.OpenProcess.restype = ctypes.c_void_p
+        k32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        k32.WaitForSingleObject.restype = ctypes.c_uint32
+        k32.CloseHandle.argtypes = [ctypes.c_void_p]
+        k32.CloseHandle.restype = ctypes.c_int
+        handle = k32.OpenProcess(0x00100000, 0, pid)
+        if not handle:
+            err = ctypes.get_last_error()
+            return 'access_denied' if err == 5 else 'dead'
+        try:
+            wait = k32.WaitForSingleObject(handle, 0)
+            return 'alive' if wait == 0x00000102 else 'dead'
+        finally:
+            k32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+        return 'alive'
+    except PermissionError:
+        return 'access_denied'
+    except OSError:
+        return 'dead'
+
+
+def check_watchdog_alive(pid_info: dict, now: datetime.datetime) -> tuple:
+    """Verify watchdog is genuinely alive using both OS PID probe and heartbeat freshness."""
+    raw_pid = pid_info.get('pid')
+    try:
+        pid = int(raw_pid) if raw_pid else 0
+    except (TypeError, ValueError):
+        pid = 0
+    if pid <= 0:
+        return False, 0, 'no_pid_file'
+
+    hb_dt = parse_iso(str(pid_info.get('heartbeat_at', '')))
+    hb_age = None
+    if hb_dt:
+        hb_age = (now - hb_dt.astimezone(datetime.timezone.utc)).total_seconds()
+
+    status = _pid_alive_status(pid)
+    if status == 'dead':
+        return False, pid, 'pid_not_running'
+
+    if hb_age is not None:
+        if hb_age > WATCHDOG_HEARTBEAT_TTL_SECONDS:
+            return False, pid, f'heartbeat_stale_{int(hb_age)}s'
+        return True, pid, 'ok'
+
+    # Legacy watchdog.pid without heartbeat_at: reject if started > 24h ago or unreadable across sandbox
+    start_dt = parse_iso(str(pid_info.get('started_at', '')))
+    if start_dt:
+        start_age = (now - start_dt.astimezone(datetime.timezone.utc)).total_seconds()
+        if start_age > 86400:
+            return False, pid, f'legacy_pid_too_old_{int(start_age)}s'
+    return (status == 'alive'), pid, ('ok_legacy' if status == 'alive' else 'sandbox_unverified_legacy')
 
 EOF_RE = re.compile(r'unexpected\s+eof|stream\s+reading\s+error|\beof\b|stream\s+closed', re.IGNORECASE)
 DEFAULT_HARNESS_ROOT = str(pathlib.Path(__file__).resolve().parent.parent.parent)
@@ -157,7 +224,7 @@ def analyze_context(
         cooldown_rem = max(cooldown_rem, cooldown_seconds - secs_since_cp)
 
     pid_info = load_json_safe(pid_p)
-    watchdog_present = bool(pid_info.get('pid'))
+    watchdog_present, watchdog_pid, watchdog_status = check_watchdog_alive(pid_info, now)
 
     # Check watchdog-written transient EOF signal
     eof_sig = load_json_safe(eof_sig_path)
@@ -242,6 +309,8 @@ def analyze_context(
         'eof_action': eof_action,
         'cooldown_remaining_seconds': cooldown_rem,
         'watchdog_heartbeat_present': watchdog_present,
+        'watchdog_pid': watchdog_pid,
+        'watchdog_status': watchdog_status,
         'thresholds': {
             'warn_tokens': warn_tokens,
             'trigger_tokens': trigger_tokens,

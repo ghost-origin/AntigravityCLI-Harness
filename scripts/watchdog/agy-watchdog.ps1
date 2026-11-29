@@ -14,6 +14,8 @@ param(
     [string]$PythonExe = '',
     [int]$EofCompactTokens = 150000,
     [int]$CompactCooldownSeconds = 120,
+    [int]$ParentPid = 0,
+    [int]$RequestTtlSeconds = 600,
     [switch]$DryRun
 )
 
@@ -112,17 +114,26 @@ function Write-WatchLog([string]$message) {
     Add-Content -Path $OutLog -Value $line -Encoding UTF8
 }
 
+function Test-ParentAlive {
+    if ($ParentPid -le 0) { return $true }
+    return [bool](Get-Process -Id $ParentPid -ErrorAction SilentlyContinue)
+}
+
 $latest = $null
 if ($WaitForNew) {
-    $start = Get-Date
+    $start = (Get-Date).AddSeconds(-3)
     Write-WatchLog ('waiting for a new log after ' + $start.ToString('yyyy-MM-dd HH:mm:ss'))
     while (-not $latest) {
+        if (-not (Test-ParentAlive)) {
+            Write-WatchLog ('parent pid ' + $ParentPid + ' exited while waiting for log; stopping watchdog')
+            exit 0
+        }
         $latest = Get-ChildItem $LogDir -Filter 'cli-*.log' -File |
             Where-Object { $_.CreationTime -ge $start } |
             Sort-Object CreationTime -Descending |
             Select-Object -First 1
         if (-not $latest) {
-            Start-Sleep -Seconds 1
+            Start-Sleep -Milliseconds 500
         }
     }
 }
@@ -140,16 +151,25 @@ if (-not $latest) {
 if (-not $PidFile) {
     $PidFile = Join-Path $repoRoot 'logs\watchdog.pid'
 }
+$script:watchdogStartedAt = [DateTimeOffset]::UtcNow.ToString('o')
+$script:lastHeartbeatAt = [DateTimeOffset]::MinValue
+
 function Write-PidHeartbeat([string]$watchedLog) {
     $pdir = Split-Path $PidFile -Parent
     if (-not (Test-Path $pdir)) { New-Item -ItemType Directory -Path $pdir -Force | Out-Null }
+    $nowUtc = [DateTimeOffset]::UtcNow
     $info = [ordered]@{
         pid                  = $PID
-        started_at           = [DateTimeOffset]::UtcNow.ToString('o')
+        parent_pid           = $ParentPid
+        started_at           = $script:watchdogStartedAt
+        heartbeat_at         = $nowUtc.ToString('o')
         watched_log          = $watchedLog
         compact_request_file = $CompactRequestFile
     }
-    $info | ConvertTo-Json | Set-Content -Path $PidFile -Encoding UTF8
+    $tmpPid = $PidFile + '.tmp.' + $PID
+    $info | ConvertTo-Json | Set-Content -Path $tmpPid -Encoding UTF8
+    Move-Item -Path $tmpPid -Destination $PidFile -Force
+    $script:lastHeartbeatAt = $nowUtc
 }
 
 Write-WatchLog ('watching ' + $latest.FullName)
@@ -169,12 +189,38 @@ $eofSeenThisTurn = $false
 $eofTokensAtDetect = 0
 $lastDispatchedReqId = ''
 
+function Test-CompactRequestExpired([object]$reqObj, [string]$filePath) {
+    $nowUtc = [DateTimeOffset]::UtcNow
+    $tsStr = ''
+    if ($reqObj.stopped_at) { $tsStr = [string]$reqObj.stopped_at }
+    elseif ($reqObj.created_at) { $tsStr = [string]$reqObj.created_at }
+    $ageSec = $null
+    if ($tsStr) {
+        try {
+            $dt = [DateTimeOffset]::Parse($tsStr)
+            $ageSec = ($nowUtc - $dt.ToUniversalTime()).TotalSeconds
+        } catch {}
+    }
+    if ($null -eq $ageSec) {
+        try {
+            $ageSec = ($nowUtc.UtcDateTime - (Get-Item $filePath).LastWriteTimeUtc).TotalSeconds
+        } catch { $ageSec = 0 }
+    }
+    return ($ageSec -gt $RequestTtlSeconds)
+}
+
 function Test-AndDispatchReadyCompact {
     if (-not (Test-Path $CompactRequestFile)) { return }
     try {
         $raw = Get-Content -Path $CompactRequestFile -Raw -Encoding UTF8 -ErrorAction Stop
         if (-not $raw) { return }
         $reqObj = $raw | ConvertFrom-Json
+        if (Test-CompactRequestExpired $reqObj $CompactRequestFile) {
+            $rid = if ($reqObj.request_id) { [string]$reqObj.request_id } else { 'unknown' }
+            Remove-Item -Path $CompactRequestFile -Force -ErrorAction SilentlyContinue
+            Write-WatchLog ('discarded expired compact_request.json (req=' + $rid + ' ttl=' + $RequestTtlSeconds + 's)')
+            return
+        }
         if ($reqObj.dispatch_ready -eq $true) {
             $rid = if ($reqObj.request_id) { [string]$reqObj.request_id } else { 'ready' }
             if ($rid -ne $script:lastDispatchedReqId) {
@@ -191,6 +237,15 @@ $lineCarry = ''
 
 try {
 while ($true) {
+    # 0. Exit cleanly if parent shell vanished, and refresh PID heartbeat every 10s
+    if (-not (Test-ParentAlive)) {
+        Write-WatchLog ('parent pid ' + $ParentPid + ' exited; stopping watchdog')
+        break
+    }
+    if (([DateTimeOffset]::UtcNow - $script:lastHeartbeatAt).TotalSeconds -ge 10) {
+        try { Write-PidHeartbeat $latest.FullName } catch {}
+    }
+
     # 1. Check dispatch_ready compact_request.json stamped by Stop hook (independent of cli log format)
     Test-AndDispatchReadyCompact
 

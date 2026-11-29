@@ -95,7 +95,53 @@ def compact_processing_active(hroot: pathlib.Path) -> bool:
     return False
 
 
-def compact_in_flight(hroot: pathlib.Path) -> bool:
+STALE_REQUEST_TTL_SECONDS = int(os.environ.get('AUTO_COMPACT_REQUEST_TTL_SECONDS', '600'))
+
+
+def _is_request_stale(req_file: pathlib.Path, watchdog_alive: bool = True) -> bool:
+    try:
+        now = datetime.datetime.now(datetime.timezone.utc)
+        data = json.loads(req_file.read_text(encoding='utf-8-sig'))
+        if not isinstance(data, dict):
+            return True
+        ts_raw = str(data.get('stopped_at') or data.get('created_at') or '')
+        age = None
+        if ts_raw:
+            try:
+                if ts_raw.endswith('Z'):
+                    ts_raw = ts_raw[:-1] + '+00:00'
+                dt = datetime.datetime.fromisoformat(ts_raw)
+                age = (now - dt.astimezone(datetime.timezone.utc)).total_seconds()
+            except Exception:
+                age = None
+        if age is None:
+            age = now.timestamp() - req_file.stat().st_mtime
+        if age > STALE_REQUEST_TTL_SECONDS:
+            return True
+        # If Stop already stamped dispatch_ready but watchdog is NOT alive, don't stay stuck forever
+        if data.get('dispatch_ready') is True and not watchdog_alive and age > 60:
+            return True
+        return False
+    except Exception:
+        return True
+
+
+def prune_stale_compact_request(hroot: pathlib.Path, watchdog_alive: bool = True) -> bool:
+    req_file = compact_request_path(hroot)
+    if not req_file.is_file() or compact_processing_active(hroot):
+        return False
+    if _is_request_stale(req_file, watchdog_alive=watchdog_alive):
+        try:
+            req_file.unlink()
+            trace_log(hroot, f'Pruned stale compact_request.json (watchdog_alive={watchdog_alive})')
+            return True
+        except Exception:
+            pass
+    return False
+
+
+def compact_in_flight(hroot: pathlib.Path, watchdog_alive: bool = True) -> bool:
+    prune_stale_compact_request(hroot, watchdog_alive=watchdog_alive)
     return compact_request_path(hroot).is_file() or compact_processing_active(hroot)
 
 
@@ -204,7 +250,8 @@ def handle_pre_invocation(payload: dict, ctx: dict, cstate: dict, hroot: pathlib
             )
 
     # 3. Normal token bands (<300k silent; 300k-400k throttled advisory; >=400k mandatory)
-    if tokens < WARN_TOKENS or cooldown > 0 or compact_in_flight(hroot):
+    wd_alive = bool(ctx.get('watchdog_heartbeat_present', False))
+    if tokens < WARN_TOKENS or cooldown > 0 or compact_in_flight(hroot, watchdog_alive=wd_alive):
         return {}
 
     if tokens >= TRIGGER_TOKENS:
@@ -232,12 +279,14 @@ def handle_pre_invocation(payload: dict, ctx: dict, cstate: dict, hroot: pathlib
 
 
 def handle_stop(payload: dict, ctx: dict, cstate: dict, hroot: pathlib.Path) -> dict:
-    # If a compact request is queued, stamp dispatch_ready=True for host watchdog and allow exit cleanly
+    # If a compact request is queued, prune if stale; otherwise stamp dispatch_ready=True for host watchdog
+    wd_alive = bool(ctx.get('watchdog_heartbeat_present', False))
+    prune_stale_compact_request(hroot, watchdog_alive=wd_alive)
     req_file = compact_request_path(hroot)
     if req_file.is_file():
         if os.environ.get('AUTO_COMPACT_HOOK_DRY_RUN') != '1':
             ok = mark_compact_request_ready(hroot)
-            trace_log(hroot, f'Stop saw compact_request.json -> mark_compact_request_ready={ok}')
+            trace_log(hroot, f'Stop saw compact_request.json -> mark_compact_request_ready={ok} watchdog_alive={wd_alive}')
         else:
             mark_compact_request_ready(hroot)
             cstate['dry_run_dispatched_pending'] = True
