@@ -3,7 +3,7 @@ name: auto-compact
 description: >-
   Autonomous context-window monitoring, EOF recovery, and automatic /compact execution via
   AntigravityCLI-Harness (<REPO_PATH>) and ~/.gemini/config/hooks.json. Use at milestones, when
-  context reaches 300k–400k+ tokens, or immediately whenever stream EOF occurs (<150k
+  context reaches 400k–450k+ tokens, or immediately whenever stream EOF occurs (<150k
   breakdown-only; >=150k compact first then break down into smaller pieces with a brief .md plan).
 ---
 
@@ -33,9 +33,9 @@ python <REPO_PATH>\scripts\hooks\check-context.py --conversation-id <conversatio
 | 场景 / 条件 | 判定动作 |
 | :--- | :--- |
 | `cooldown_remaining_seconds > 0` | **不触发压缩**（若因 EOF 触发且 `< 150k`，仍执行拆分规划） |
-| 常规：`< 300,000` tokens | **不压缩**（`continue`，钩子完全静默） |
-| 常规：`300,000 <= tokens < 400,000` | **可压缩**：`PreInvocation` 节流提醒；完成当前阶段里程碑、落盘检查点后执行压缩 |
-| 常规：`>= 400,000` tokens | **强制压缩**：`PreInvocation` 强提醒；完成当前原子写入、更新检查点后立即压缩。若模型结束本轮仍遗忘，`Stop` hook 会自动拉回一次（`decision: "continue"`）要求先落盘并执行压缩 |
+| 常规：`< 400,000` tokens | **不压缩**（`continue`，钩子完全静默） |
+| 常规：`400,000 <= tokens < 450,000` | **优先触发压缩**：`PreInvocation` 节流提醒；完成当前阶段里程碑、落盘检查点后执行压缩 |
+| 常规：`>= 450,000` tokens | **强制压缩上限**：`PreInvocation` 强提醒；完成当前原子写入、更新检查点后立即压缩。若模型结束本轮仍遗忘，`Stop` hook 会自动拉回一次（`decision: "continue"`）要求先落盘并执行压缩 |
 | **EOF 发生且 `< 150,000` tokens** | **不压缩，立刻拆分规划**：立即将剩余任务拆分为更小块（break down into smaller pieces），做一轮规划并落盘一份简要的 Markdown 规划文件（如 `scratch/BREAKDOWN_PLAN.md`），防止再次 EOF |
 | **EOF 发生且 `>= 150,000` tokens** | **先压缩，再拆分规划**：Step 1 立即触发 `/compact`；Step 2 压缩完成后立刻执行与 `< 150k` 完全一致的任务拆分、规划并写入简要 `.md` 规划文件，再继续执行 |
 

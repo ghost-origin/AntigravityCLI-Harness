@@ -6,7 +6,7 @@
 
 面向 **Google Antigravity CLI（`agy`）** 的 Windows 无人值守治理与自愈 Harness（与网络/代理层完全解耦）：
 
-- **原生生命周期钩子守卫（`PreInvocation` / `Stop`）**：直接读取 `transcript.jsonl` 精确度量上下文 token，支持可配置阈值（默认：`<300k` 静默，`300k–400k` 里程碑提醒，`>=400k` 强制提醒 + `Stop` 钩子单次拉回落盘并压缩）。
+- **原生生命周期钩子守卫（`PreInvocation` / `Stop`）**：直接读取 `transcript.jsonl` 度量上下文 token，支持在 `Config/harness.config` 与环境变量中配置阈值（默认：`<400k` 静默，`400k–450k` 里程碑触发压缩，`>=450k` 强制提醒 + `Stop` 钩子单次拉回落盘并压缩）。
 - **EOF 分级自愈**：
   - 流式 EOF 发生且 `tokens < 150k`：不压缩，立刻要求模型将剩余任务拆分为更小块（break down into smaller pieces），做一轮规划并落盘简要的 Markdown 规划文件。
   - 流式 EOF 发生且 `tokens >= 150k`：先自动执行 `/compact` 压缩上下文，压缩完成后再自动触发相同的任务拆分与规划流程。
@@ -97,7 +97,7 @@ agy
 - `AGY_HARNESS_PYTHON`：显式指定 `agy-watchdog.ps1` 使用的 Python 可执行文件路径（默认从 `PATH` 查找 `python`）。
 - `AGY_CLI_AUTO_COMPACT_OVERRIDE`：Antigravity CLI（`1.5.15+`）原生内核级自动压缩硬兜底阈值（例如 `750K`）。
 - `AGY_SIDEBAR` / `AGY_SIDEBAR_WIDTH_RATIO` / `AGY_SIDEBAR_NO_RESIZE`：控制公式侧边栏开关（设为 `0` 禁用）、宽度比例（默认 `0.38`）及是否自动调整左侧终端尺寸。
-- `AUTO_COMPACT_WARN_TOKENS` / `AUTO_COMPACT_TRIGGER_TOKENS` / `AUTO_COMPACT_EOF_TOKENS` / `AUTO_COMPACT_COOLDOWN_SECONDS`：覆盖钩子阈值与冷却时长（默认 `300000` / `400000` / `150000` / `180`）。
+- `AUTO_COMPACT_WARN_TOKENS` / `AUTO_COMPACT_TRIGGER_TOKENS` / `AUTO_COMPACT_EOF_TOKENS` / `AUTO_COMPACT_COOLDOWN_SECONDS`：覆盖钩子阈值与冷却时长（默认 `400000` / `450000` / `150000` / `180`）。
 
 ## 运行依赖
 

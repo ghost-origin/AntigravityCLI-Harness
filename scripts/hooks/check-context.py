@@ -139,11 +139,21 @@ def is_eof_record(rec: dict) -> bool:
     return bool(EOF_RE.search(blob))
 
 
+def _cfg_int(cfg: dict, section: str, key: str, default: int) -> int:
+    try:
+        v = cfg.get(section, {}).get(key, '')
+        if v:
+            return int(v)
+    except (TypeError, ValueError):
+        pass
+    return default
+
+
 def analyze_context(
     conversation_id: str = '',
     transcript: str = '',
-    warn_tokens: int = 300000,
-    trigger_tokens: int = 400000,
+    warn_tokens: int = 400000,
+    trigger_tokens: int = 450000,
     eof_compact_tokens: int = 150000,
     cooldown_seconds: int = 180,
     harness_root: str = DEFAULT_HARNESS_ROOT,
@@ -159,6 +169,7 @@ def analyze_context(
     total_steps = 0
     checkpoint_count = 0
     last_cp_at = None
+    first_planner_tokens = None
     last_planner = None
     steps_since_cp = 0
     errors_since_cp = 0
@@ -195,12 +206,16 @@ def analyze_context(
                         last_eof_step_idx = idx
                         last_eof_at = d.get('created_at', '')
                 elif stype == 'PLANNER_RESPONSE':
+                    if first_planner_tokens is None:
+                        first_planner_tokens = int(d.get('input_tokens', 0)) + int(d.get('cache_read_tokens', 0))
                     last_planner = d
 
     inp = int(last_planner.get('input_tokens', 0)) if last_planner else 0
     cache = int(last_planner.get('cache_read_tokens', 0)) if last_planner else 0
     out_tok = int(last_planner.get('output_tokens', 0)) if last_planner else 0
     current_tokens = inp + cache
+    baseline_tokens = int(first_planner_tokens or 0)
+    estimated_dialog_tokens = max(0, current_tokens - baseline_tokens) if current_tokens else 0
 
     secs_since_cp = None
     dt_cp = parse_iso(last_cp_at)
@@ -291,6 +306,9 @@ def analyze_context(
         'conversation_id': conv_id,
         'transcript_path': str(tpath),
         'current_tokens': current_tokens,
+        'current_tokens_kib': round(current_tokens / 1024.0, 1),
+        'estimated_dialog_tokens': estimated_dialog_tokens,
+        'system_baseline_tokens': baseline_tokens,
         'last_input_tokens': inp,
         'last_cache_read_tokens': cache,
         'last_output_tokens': out_tok,
@@ -324,13 +342,19 @@ def analyze_context(
 
 
 def main():
+    cfg = _load_cfg(DEFAULT_HARNESS_ROOT)
+    def_warn = int(os.environ.get('AUTO_COMPACT_WARN_TOKENS', str(_cfg_int(cfg, 'thresholds', 'warn_tokens', 400000))))
+    def_trig = int(os.environ.get('AUTO_COMPACT_TRIGGER_TOKENS', str(_cfg_int(cfg, 'thresholds', 'trigger_tokens', 450000))))
+    def_eof = int(os.environ.get('AUTO_COMPACT_EOF_TOKENS', str(_cfg_int(cfg, 'thresholds', 'eof_compact_tokens', 150000))))
+    def_cd = int(os.environ.get('AUTO_COMPACT_COOLDOWN_SECONDS', str(_cfg_int(cfg, 'thresholds', 'cooldown_seconds', 180))))
+
     ap = argparse.ArgumentParser(description='Measure Antigravity context usage from transcript.jsonl')
     ap.add_argument('--conversation-id', default='')
     ap.add_argument('--transcript', default='')
-    ap.add_argument('--warn-tokens', type=int, default=300000)
-    ap.add_argument('--trigger-tokens', type=int, default=400000)
-    ap.add_argument('--eof-compact-tokens', type=int, default=150000)
-    ap.add_argument('--cooldown-seconds', type=int, default=180)
+    ap.add_argument('--warn-tokens', type=int, default=def_warn)
+    ap.add_argument('--trigger-tokens', type=int, default=def_trig)
+    ap.add_argument('--eof-compact-tokens', type=int, default=def_eof)
+    ap.add_argument('--cooldown-seconds', type=int, default=def_cd)
     ap.add_argument('--harness-root', default=DEFAULT_HARNESS_ROOT)
     ap.add_argument('--milestone', action='store_true', help='Hint that a pipeline stage/milestone just finished')
     args = ap.parse_args()

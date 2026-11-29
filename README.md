@@ -6,7 +6,7 @@
 
 Unattended Windows harness for **Google Antigravity CLI (`agy`)**:
 
-- **Lifecycle Hook Guard (`PreInvocation` / `Stop`)**: Objective token tracking from `transcript.jsonl` with configurable thresholds (default: `<300k` silent, `300k–400k` milestone advisory, `>=400k` mandatory reminder + one-time `Stop` pullback).
+- **Lifecycle Hook Guard (`PreInvocation` / `Stop`)**: Tracks API prompt tokens from `transcript.jsonl` with configurable thresholds in `Config/harness.config` or environment variables (default: `<400k` silent, `400k–450k` milestone auto-compact trigger, `>=450k` mandatory hard ceiling + one-time `Stop` pullback).
 - **Tiered EOF Recovery**:
   - `tokens < 150k` on stream EOF: skip compaction and immediately direct the agent to break down the remaining task and write a concise Markdown plan file.
   - `tokens >= 150k` on stream EOF: compact first (`/compact`), then automatically trigger the same task breakdown & plan directive.
@@ -96,7 +96,7 @@ Optional environment variables:
 - `AGY_EXE`: Explicit path to `agy.exe` (defaults to searching `PATH`).
 - `AGY_HARNESS_PYTHON`: Explicit Python executable path for `agy-watchdog.ps1` (defaults to `python` on `PATH`).
 - `AGY_CLI_AUTO_COMPACT_OVERRIDE`: Native Antigravity CLI (`1.5.15+`) hard auto-compact fallback (e.g., `750K`).
-- `AUTO_COMPACT_WARN_TOKENS` / `AUTO_COMPACT_TRIGGER_TOKENS` / `AUTO_COMPACT_EOF_TOKENS` / `AUTO_COMPACT_COOLDOWN_SECONDS`: Override hook thresholds (defaults: `300000` / `400000` / `150000` / `180`).
+- `AUTO_COMPACT_WARN_TOKENS` / `AUTO_COMPACT_TRIGGER_TOKENS` / `AUTO_COMPACT_EOF_TOKENS` / `AUTO_COMPACT_COOLDOWN_SECONDS`: Override hook thresholds (defaults: `400000` / `450000` / `150000` / `180`).
 
 ## Requirements
 

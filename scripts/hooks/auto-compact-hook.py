@@ -20,10 +20,20 @@ try:
 except Exception:
     HARNESS_CFG = {}
 
-WARN_TOKENS = int(os.environ.get('AUTO_COMPACT_WARN_TOKENS', '300000'))
-TRIGGER_TOKENS = int(os.environ.get('AUTO_COMPACT_TRIGGER_TOKENS', '400000'))
-EOF_COMPACT_TOKENS = int(os.environ.get('AUTO_COMPACT_EOF_TOKENS', '150000'))
-COOLDOWN_SECONDS = int(os.environ.get('AUTO_COMPACT_COOLDOWN_SECONDS', '180'))
+def _cfg_int(section: str, key: str, default: int) -> int:
+    try:
+        v = HARNESS_CFG.get(section, {}).get(key, '')
+        if v:
+            return int(v)
+    except (TypeError, ValueError):
+        pass
+    return default
+
+
+WARN_TOKENS = int(os.environ.get('AUTO_COMPACT_WARN_TOKENS', str(_cfg_int('thresholds', 'warn_tokens', 400000))))
+TRIGGER_TOKENS = int(os.environ.get('AUTO_COMPACT_TRIGGER_TOKENS', str(_cfg_int('thresholds', 'trigger_tokens', 450000))))
+EOF_COMPACT_TOKENS = int(os.environ.get('AUTO_COMPACT_EOF_TOKENS', str(_cfg_int('thresholds', 'eof_compact_tokens', 150000))))
+COOLDOWN_SECONDS = int(os.environ.get('AUTO_COMPACT_COOLDOWN_SECONDS', str(_cfg_int('thresholds', 'cooldown_seconds', 180))))
 
 
 def cfg_path(section: str, key: str, fallback: pathlib.Path) -> pathlib.Path:

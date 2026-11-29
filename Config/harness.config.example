@@ -56,3 +56,11 @@ state_file = ${REPO_ROOT}/tmp/sidebar_state.json
 dock_registry_dir = ${REPO_ROOT}/tmp/sidebar_docks
 edge_profile_dir = ${REPO_ROOT}/tmp/edge-sidebar-profile
 width_ratio = 0.38
+
+[thresholds]
+# Context auto-compact thresholds based on API prompt tokens (input_tokens + cache_read_tokens).
+# < warn_tokens: silent; warn_tokens..trigger_tokens: milestone auto-compact; >= trigger_tokens: hard limit.
+warn_tokens = 400000
+trigger_tokens = 450000
+eof_compact_tokens = 150000
+cooldown_seconds = 180
