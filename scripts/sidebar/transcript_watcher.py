@@ -28,6 +28,8 @@ STRIP_TAGS_RE = re.compile(
 )
 UPLOADED_IMG_RE = re.compile(r'^\s*-\s+([A-Za-z]:[^\r\n]+?\.(?:png|jpe?g|gif|webp|bmp|svg))\s*$', re.IGNORECASE | re.MULTILINE)
 PBTXT_TITLE_RE = re.compile(r'title\s*:\s*"((?:\\.|[^"\\])*)"')
+QA_META_LINE_RE = re.compile(r'^(?:Created At|Completed At)\s*:')
+QA_ANSWER_LINE_RE = re.compile(r'^A(\d+)\s*:\s*(.*)$')
 
 
 def _unescape_pbtxt(val: str) -> str:
@@ -229,6 +231,74 @@ def extract_media_items(rec: dict, raw_content: str) -> list:
     return out
 
 
+def _strip_qa_meta(raw_content: str) -> str:
+    body_lines = []
+    in_header = True
+    for line in (raw_content or '').splitlines():
+        if in_header and (not line.strip() or QA_META_LINE_RE.match(line.strip())):
+            continue
+        in_header = False
+        body_lines.append(line)
+    return '\n'.join(body_lines).strip()
+
+
+def parse_ask_question_answers(raw_content: str):
+    """Parse A1:/A2:... answers from an ask_question GENERIC result record."""
+    body = _strip_qa_meta(raw_content)
+    if not body:
+        return {}, ''
+    answers = {}
+    cur_idx = None
+    cur_lines = []
+    for line in body.splitlines():
+        m = QA_ANSWER_LINE_RE.match(line)
+        if m:
+            if cur_idx is not None:
+                answers[cur_idx] = '\n'.join(cur_lines).strip()
+            cur_idx = int(m.group(1))
+            cur_lines = [m.group(2)]
+        elif cur_idx is not None:
+            cur_lines.append(line)
+    if cur_idx is not None:
+        answers[cur_idx] = '\n'.join(cur_lines).strip()
+    if answers:
+        return answers, body
+    return {}, body
+
+
+def _looks_like_qa_result(rec: dict) -> bool:
+    if not isinstance(rec, dict) or rec.get('type') != 'GENERIC':
+        return False
+    body = _strip_qa_meta(str(rec.get('content', '')))
+    if not body:
+        return False
+    first_line = body.splitlines()[0].strip()
+    return bool(QA_ANSWER_LINE_RE.match(first_line))
+
+
+def _match_ask_question_result(tc_idx: int, total_tcs: int, generic_recs: list, used_indices: set):
+    # 1. Exact positional match if it looks like Q&A output or all tool results are present
+    if tc_idx < len(generic_recs) and tc_idx not in used_indices:
+        cand = generic_recs[tc_idx]
+        if _looks_like_qa_result(cand) or len(generic_recs) >= total_tcs:
+            used_indices.add(tc_idx)
+            return cand
+    # 2. Otherwise search any unmatched GENERIC record in this turn that has A1:... output
+    for gi, cand in enumerate(generic_recs):
+        if gi in used_indices:
+            continue
+        if _looks_like_qa_result(cand):
+            used_indices.add(gi)
+            return cand
+    # 3. If still unmatched and there is an in-flight/non-DONE GENERIC at tc_idx
+    if tc_idx < len(generic_recs) and tc_idx not in used_indices:
+        cand = generic_recs[tc_idx]
+        if str(cand.get('status', '')).upper() != 'DONE':
+            used_indices.add(tc_idx)
+            return cand
+    return None
+
+
 def parse_transcript(tpath: pathlib.Path) -> list:
     if not tpath or not tpath.is_file():
         return []
@@ -238,6 +308,7 @@ def parse_transcript(tpath: pathlib.Path) -> list:
     except OSError:
         return []
 
+    records = []
     for line in text.splitlines():
         line = line.strip()
         if not line:
@@ -246,7 +317,12 @@ def parse_transcript(tpath: pathlib.Path) -> list:
             rec = json.loads(line)
         except json.JSONDecodeError:
             continue
+        if isinstance(rec, dict):
+            records.append(rec)
 
+    turn_types = {'PLANNER_RESPONSE', 'USER_INPUT', 'CHECKPOINT'}
+
+    for idx, rec in enumerate(records):
         rtype = rec.get('type', '')
         step = rec.get('step_index', len(messages))
         created = rec.get('created_at', '')
@@ -267,17 +343,89 @@ def parse_transcript(tpath: pathlib.Path) -> list:
             })
         elif rtype == 'PLANNER_RESPONSE':
             content = str(rec.get('content', '')).strip()
-            if not content:
+            if content:
+                messages.append({
+                    'id': f'a-{step}',
+                    'step_index': step,
+                    'role': 'assistant',
+                    'created_at': created,
+                    'model': str(rec.get('model', '')),
+                    'content': content,
+                    'media': [],
+                })
+
+            tcs = rec.get('tool_calls') or []
+            if not isinstance(tcs, list):
                 continue
-            messages.append({
-                'id': f'a-{step}',
-                'step_index': step,
-                'role': 'assistant',
-                'created_at': created,
-                'model': str(rec.get('model', '')),
-                'content': content,
-                'media': [],
-            })
+            aq_calls = [
+                (tc_idx, tc)
+                for tc_idx, tc in enumerate(tcs)
+                if isinstance(tc, dict) and tc.get('name') == 'ask_question'
+            ]
+            if not aq_calls:
+                continue
+
+            generic_recs = []
+            j = idx + 1
+            while j < len(records) and records[j].get('type') == 'GENERIC':
+                generic_recs.append(records[j])
+                j += 1
+
+            has_subsequent_turn = any(
+                r.get('type') in turn_types for r in records[idx + 1:]
+            )
+            used_generic = set()
+
+            for tc_idx, tc in aq_calls:
+                args = tc.get('args') if isinstance(tc.get('args'), dict) else {}
+                raw_qs = args.get('questions') if isinstance(args.get('questions'), list) else []
+                questions = []
+                for q in raw_qs:
+                    if not isinstance(q, dict):
+                        continue
+                    q_text = str(q.get('question') or '').strip()
+                    raw_opts = q.get('options') if isinstance(q.get('options'), list) else []
+                    opts = [str(o).strip() for o in raw_opts if str(o).strip()]
+                    if not q_text and not opts:
+                        continue
+                    questions.append({
+                        'question': q_text,
+                        'options': opts,
+                        'is_multi_select': bool(q.get('is_multi_select', False)),
+                        'answer': '',
+                    })
+                if not questions:
+                    continue
+
+                res_rec = _match_ask_question_result(tc_idx, len(tcs), generic_recs, used_generic)
+                answers_map = {}
+                answer_raw = ''
+                completed = False
+                if res_rec is not None:
+                    res_status = str(res_rec.get('status', '')).upper()
+                    res_content = str(res_rec.get('content', ''))
+                    answers_map, answer_raw = parse_ask_question_answers(res_content)
+                    has_completed_ts = ('Completed At:' in res_content)
+                    completed = (res_status == 'DONE') or bool(answers_map) or has_completed_ts or has_subsequent_turn
+                else:
+                    completed = has_subsequent_turn
+
+                for q_i, q_item in enumerate(questions, start=1):
+                    if q_i in answers_map:
+                        q_item['answer'] = answers_map[q_i]
+
+                messages.append({
+                    'id': f'q-{step}-{tc_idx}',
+                    'step_index': step,
+                    'role': 'question',
+                    'created_at': created,
+                    'model': str(rec.get('model', '')),
+                    'questions': questions,
+                    'completed': completed,
+                    'answer_raw': '' if answers_map else answer_raw,
+                    'content': '',
+                    'media': [],
+                })
     return messages
 
 

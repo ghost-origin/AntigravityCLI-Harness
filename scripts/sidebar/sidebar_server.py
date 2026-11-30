@@ -34,9 +34,11 @@ except Exception:
 WEB_DIR = pathlib.Path(HARNESS_CFG.get('sidebar', {}).get('web_dir') or (SCRIPT_DIR / 'web'))
 VENDOR_DIR = pathlib.Path(HARNESS_CFG.get('sidebar', {}).get('vendor_dir') or (SCRIPT_DIR / 'vendor'))
 DOCK_REG_DIR = pathlib.Path(HARNESS_CFG.get('sidebar', {}).get('dock_registry_dir') or (REPO_ROOT / 'tmp' / 'sidebar_docks'))
+WATCHDOG_REG_DIR = pathlib.Path(HARNESS_CFG.get('watchdog', {}).get('registry_dir') or (REPO_ROOT / 'logs' / 'watchdogs'))
 TAB_CONV_RE = re.compile(r'\[([0-9a-fA-F]{8})\]')
 
 sys.path.insert(0, str(SCRIPT_DIR))
+import console_qa_sync as cqs  # noqa: E402
 import system_monitor as sm  # noqa: E402
 import transcript_watcher as tw  # noqa: E402
 import window_docker as wd  # noqa: E402
@@ -66,7 +68,7 @@ def process_alive(pid: int) -> bool:
 
 
 class SidebarState:
-    def __init__(self, brain_dir: pathlib.Path, conv_id: str = '', enable_clipboard: bool = True):
+    def __init__(self, brain_dir: pathlib.Path, conv_id: str = '', enable_clipboard: bool = True, parent_pid: int = 0, enable_qa_sync: bool = True):
         self.brain_dir = brain_dir
         self.auto_follow = not bool(conv_id)
         self.selected_conv = conv_id
@@ -77,9 +79,12 @@ class SidebarState:
         self.messages = []
         self.conversations = []
         self.clipboard = tw.ClipboardImageWatcher() if enable_clipboard else None
+        self.qa_sync = cqs.ConsoleQASync(WATCHDOG_REG_DIR, fallback_pid=parent_pid, alive_fn=process_alive) if enable_qa_sync else None
+        self.qa_focus = None
         self.sysmon = sm.SystemMonitor()
         self.metrics = self.sysmon.sample()
         self.topmost = False
+        self.layout = 'right'
         self.lock = threading.Lock()
         self.clients = set()
         self.stop_event = threading.Event()
@@ -155,8 +160,32 @@ class SidebarState:
                 'messages': list(self.messages),
                 'clipboard': self.clipboard.meta() if self.clipboard else {'has_image': False},
                 'topmost': self.topmost,
+                'layout': self.layout,
+                'qa_focus': dict(self.qa_focus) if self.qa_focus else None,
                 'metrics': dict(self.metrics),
             }
+
+    def latest_pending_question(self):
+        with self.lock:
+            for msg in reversed(self.messages):
+                if msg.get('role') == 'question' and not msg.get('completed'):
+                    return msg
+        return None
+
+    def refresh_qa_focus(self) -> bool:
+        pending = self.latest_pending_question()
+        if pending and self.qa_sync:
+            with self.lock:
+                cid = self.active_conv
+            focus = self.qa_sync.poll(cid, pending)
+        else:
+            focus = None
+        with self.lock:
+            changed = (focus != self.qa_focus)
+            self.qa_focus = focus
+        if changed:
+            self.broadcast('qa_focus', focus or {})
+        return pending is not None
 
     def refresh_metrics(self):
         sample = self.sysmon.sample()
@@ -404,13 +433,28 @@ def make_handler(state: SidebarState, server_ref: dict):
                     state.topmost = actual
                 state.broadcast('topmost', {'topmost': actual})
                 return self._send_json(200, {'ok': True, 'topmost': actual})
+            if parsed.path == '/api/layout':
+                raw_layout = str(data.get('layout', '')).strip().lower()
+                if raw_layout not in wd.VALID_LAYOUTS:
+                    return self._send_json(400, {'ok': False, 'error': 'invalid layout'})
+                docker = server_ref.get('docker')
+                actual = docker.set_layout(raw_layout) if docker else raw_layout
+                with state.lock:
+                    state.layout = actual
+                state.broadcast('layout', {'layout': actual})
+                return self._send_json(200, {'ok': True, 'layout': actual})
             if parsed.path == '/api/dock':
                 docker = server_ref.get('docker')
                 th = int(data.get('term_hwnd') or 0)
                 eh = int(data.get('edge_hwnd') or 0)
+                req_layout = wd.normalize_layout(data.get('layout') or state.layout)
                 ok = False
                 if docker:
-                    ok = docker.attach(th, eh, ratio=float(data.get('width_ratio') or 0.38))
+                    ok = docker.attach(th, eh, ratio=float(data.get('width_ratio') or 0.38), layout=req_layout)
+                if ok:
+                    with state.lock:
+                        state.layout = req_layout
+                    state.broadcast('layout', {'layout': req_layout})
                 if ok and th:
                     try:
                         DOCK_REG_DIR.mkdir(parents=True, exist_ok=True)
@@ -427,17 +471,17 @@ def make_handler(state: SidebarState, server_ref: dict):
                 return self._send_json(200, {'ok': ok})
             if parsed.path == '/api/shutdown':
                 self._send_json(200, {'ok': True})
-                trigger_shutdown(state, server_ref)
+                trigger_shutdown(state, server_ref, close_edge=True)
                 return
             self._send_json(404, {'error': 'unknown route'})
 
     return Handler
 
 
-def trigger_shutdown(state: SidebarState, server_ref: dict):
+def trigger_shutdown(state: SidebarState, server_ref: dict, close_edge: bool = False):
     docker = server_ref.get('docker')
     if docker:
-        docker.stop()
+        docker.stop(close_edge=close_edge)
     if getattr(state, 'sysmon', None):
         state.sysmon.close()
     reg = server_ref.get('dock_reg_file')
@@ -447,6 +491,7 @@ def trigger_shutdown(state: SidebarState, server_ref: dict):
         except OSError:
             pass
     state.broadcast('shutdown', {'reason': 'requested'})
+    time.sleep(0.08)
     state.stop_event.set()
     srv = server_ref.get('server')
     if srv:
@@ -469,12 +514,17 @@ def main():
         os.chdir(str(REPO_ROOT))
     except OSError:
         pass
-    state = SidebarState(brain_dir, conv_id=args.conversation_id, enable_clipboard=not args.no_clipboard)
+    state = SidebarState(
+        brain_dir,
+        conv_id=args.conversation_id,
+        enable_clipboard=not args.no_clipboard,
+        parent_pid=args.parent_pid,
+    )
     server_ref = {}
     server = ThreadingServer((args.host, args.port), make_handler(state, server_ref))
     server_ref['server'] = server
     server_ref['docker'] = wd.WindowDocker(
-        on_edge_closed=lambda: trigger_shutdown(state, server_ref),
+        on_edge_closed=lambda: trigger_shutdown(state, server_ref, close_edge=False),
         on_term_title_changed=state.handle_term_title_changed,
     )
     actual_port = server.server_address[1]
@@ -493,22 +543,30 @@ def main():
 
     def poll_loop():
         last_metrics_at = 0.0
+        last_refresh_at = 0.0
         while not state.stop_event.is_set():
             if args.parent_pid and not process_alive(args.parent_pid):
-                trigger_shutdown(state, server_ref)
+                trigger_shutdown(state, server_ref, close_edge=True)
                 break
+            now_mono = time.monotonic()
+            if now_mono - last_refresh_at >= 0.30:
+                last_refresh_at = now_mono
+                try:
+                    state.refresh(force=False)
+                except Exception:
+                    pass
+            has_pending_qa = False
             try:
-                state.refresh(force=False)
+                has_pending_qa = state.refresh_qa_focus()
             except Exception:
                 pass
-            now_mono = time.monotonic()
             if now_mono - last_metrics_at >= 1.5:
                 last_metrics_at = now_mono
                 try:
                     state.refresh_metrics()
                 except Exception:
                     pass
-            time.sleep(0.35)
+            time.sleep(0.10 if has_pending_qa else 0.35)
 
     threading.Thread(target=poll_loop, daemon=True).start()
     print(f'SIDEBAR_URL={url}', flush=True)

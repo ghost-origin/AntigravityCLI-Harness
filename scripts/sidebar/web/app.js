@@ -9,6 +9,8 @@
   var btnFilter = document.getElementById('btnFilter');
   var btnAutoScroll = document.getElementById('btnAutoScroll');
   var btnTheme = document.getElementById('btnTheme');
+  var btnLayoutRight = document.getElementById('btnLayoutRight');
+  var btnLayoutTop = document.getElementById('btnLayoutTop');
   var btnPin = document.getElementById('btnPin');
   var metricGpuWrap = document.getElementById('metricGpuWrap');
   var metricGpuVal = document.getElementById('metricGpuVal');
@@ -34,8 +36,46 @@
     mermaidSeq: 0,
     menuOpen: false,
     ctxConv: null,
-    topmost: false
+    topmost: false,
+    layout: 'right',
+    activeConvId: '',
+    qaStatus: {},
+    qaCollapsed: {},
+    qaFocus: null
   };
+
+  function applyLayoutUI(layout) {
+    var mode = (layout === 'top') ? 'top' : 'right';
+    state.layout = mode;
+    document.documentElement.setAttribute('data-layout', mode);
+    if (btnLayoutRight) {
+      btnLayoutRight.classList.toggle('active', mode === 'right');
+      btnLayoutRight.setAttribute('aria-pressed', mode === 'right' ? 'true' : 'false');
+    }
+    if (btnLayoutTop) {
+      btnLayoutTop.classList.toggle('active', mode === 'top');
+      btnLayoutTop.setAttribute('aria-pressed', mode === 'top' ? 'true' : 'false');
+    }
+  }
+
+  function switchLayout(targetLayout) {
+    var mode = (targetLayout === 'top') ? 'top' : 'right';
+    if (state.layout === mode) return;
+    fetch('/api/layout', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ layout: mode })
+    }).then(function (r) { return r.json(); }).then(function (res) {
+      if (res && res.ok) {
+        applyLayoutUI(res.layout);
+        showToast(res.layout === 'top' ? '已切换为终端上方竖直堆叠布局' : '已切换为右侧侧边栏布局');
+      } else {
+        showToast('布局切换失败');
+      }
+    }).catch(function () {
+      showToast('布局切换请求失败');
+    });
+  }
 
   function applyTopmostUI(enabled) {
     state.topmost = !!enabled;
@@ -170,6 +210,18 @@
     applyTheme(cur === 'dark' ? 'light' : 'dark');
     renderFeed();
   });
+
+  if (btnLayoutRight) {
+    btnLayoutRight.addEventListener('click', function () {
+      switchLayout('right');
+    });
+  }
+
+  if (btnLayoutTop) {
+    btnLayoutTop.addEventListener('click', function () {
+      switchLayout('top');
+    });
+  }
 
   btnPin.addEventListener('click', function () {
     var next = !state.topmost;
@@ -418,6 +470,230 @@
     }
   }
 
+  function resolveQuestionCollapsed(msg) {
+    var qid = msg.id || ('q-' + msg.step_index);
+    var isDone = !!msg.completed;
+    if (!(qid in state.qaStatus)) {
+      state.qaStatus[qid] = isDone;
+      state.qaCollapsed[qid] = isDone;
+    } else if (!state.qaStatus[qid] && isDone) {
+      state.qaStatus[qid] = true;
+      state.qaCollapsed[qid] = true;
+    } else if (state.qaStatus[qid] && !isDone) {
+      state.qaStatus[qid] = false;
+      state.qaCollapsed[qid] = false;
+    }
+    return !!state.qaCollapsed[qid];
+  }
+
+  function stripRecommendedPrefix(text) {
+    return String(text || '').replace(/^\(Recommended\)\s*/i, '').trim();
+  }
+
+  function isOptionChosen(optText, answerText, isMulti) {
+    var ans = String(answerText || '').trim();
+    if (!ans) return false;
+    var optRaw = String(optText || '').trim();
+    var optClean = stripRecommendedPrefix(optRaw);
+    var ansClean = stripRecommendedPrefix(ans);
+    if (ans === optRaw || ansClean === optClean) return true;
+    if (isMulti && optClean) {
+      if (ans.indexOf(optRaw) >= 0 || ansClean.indexOf(optClean) >= 0) return true;
+      var parts = ans.split(/[\n,;；]+/).map(function (s) { return stripRecommendedPrefix(s); });
+      return parts.indexOf(optClean) >= 0;
+    }
+    return false;
+  }
+
+  function applyQaFocusUI(focus) {
+    state.qaFocus = (focus && focus.qa_id) ? focus : null;
+    var cards = feedEl.querySelectorAll('.card.question');
+    cards.forEach(function (card) {
+      card.querySelectorAll('.qa-item.active-q').forEach(function (el) { el.classList.remove('active-q'); });
+      card.querySelectorAll('.qa-option.focused, .qa-option.live-checked').forEach(function (el) {
+        el.classList.remove('focused', 'live-checked');
+        var idxEl = el.querySelector('.qa-opt-idx');
+        if (idxEl && !el.classList.contains('chosen')) {
+          var orig = el.getAttribute('data-orig-idx') || '';
+          if (orig) idxEl.textContent = orig;
+        }
+      });
+    });
+
+    if (!state.qaFocus) return;
+    var targetCard = null;
+    for (var i = 0; i < cards.length; i++) {
+      if (cards[i].getAttribute('data-qa-id') === state.qaFocus.qa_id && cards[i].classList.contains('qa-pending')) {
+        targetCard = cards[i];
+        break;
+      }
+    }
+    if (!targetCard) return;
+
+    var activeQ = Number(state.qaFocus.active_question || 1);
+    var focusedOpt = Number(state.qaFocus.focused_option || 0);
+    var checkedList = Array.isArray(state.qaFocus.checked_options) ? state.qaFocus.checked_options : [];
+
+    var qItem = targetCard.querySelector('.qa-item[data-q-index="' + activeQ + '"]');
+    if (!qItem) return;
+    qItem.classList.add('active-q');
+
+    checkedList.forEach(function (num) {
+      var chkEl = qItem.querySelector('.qa-option[data-opt-index="' + num + '"]');
+      if (chkEl) {
+        chkEl.classList.add('live-checked');
+        var idxEl = chkEl.querySelector('.qa-opt-idx');
+        if (idxEl) idxEl.textContent = '✓';
+      }
+    });
+
+    if (focusedOpt > 0) {
+      var focEl = qItem.querySelector('.qa-option[data-opt-index="' + focusedOpt + '"]');
+      if (focEl) {
+        focEl.classList.add('focused');
+        var fRect = focEl.getBoundingClientRect();
+        var cRect = feedEl.getBoundingClientRect();
+        if (fRect.top < cRect.top + 8 || fRect.bottom > cRect.bottom - 8) {
+          focEl.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+        }
+      }
+    }
+  }
+
+  function renderQuestionCard(msg) {
+    var questions = Array.isArray(msg.questions) ? msg.questions : [];
+    var qid = msg.id || ('q-' + msg.step_index);
+    var isDone = !!msg.completed;
+    var collapsed = resolveQuestionCollapsed(msg);
+
+    var card = document.createElement('article');
+    card.className = 'card question ' + (isDone ? 'qa-completed' : 'qa-pending') + (collapsed ? ' collapsed' : '');
+    card.setAttribute('data-qa-id', qid);
+
+    var firstQ = questions.length > 0 ? String(questions[0].question || '').replace(/\s+/g, ' ').trim() : '交互提问';
+    var preview = firstQ.length > 68 ? (firstQ.slice(0, 68) + '...') : firstQ;
+    var countTag = questions.length > 1 ? ('<span class="qa-count">' + questions.length + ' 题</span>') : '';
+    var statusText = isDone ? '已完成' : '待回答';
+    var timeText = formatTime(msg.created_at);
+
+    var headBtn = document.createElement('button');
+    headBtn.type = 'button';
+    headBtn.className = 'qa-head';
+    headBtn.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+    headBtn.title = collapsed ? '点击展开提问详情' : '点击折叠提问详情';
+    headBtn.innerHTML =
+      '<span class="qa-head-left">' +
+        '<span class="qa-chevron">' + (collapsed ? '▸' : '▾') + '</span>' +
+        '<span class="role-badge">提问</span>' +
+        '<span class="qa-status ' + (isDone ? 'done' : 'pending') + '">' + statusText + '</span>' +
+        countTag +
+        '<span class="qa-preview">' + window.AgyMathMarkdown.escapeHtml(preview) + '</span>' +
+      '</span>' +
+      '<span class="qa-head-right">' +
+        (timeText ? ('<span class="qa-time">' + window.AgyMathMarkdown.escapeHtml(timeText) + '</span>') : '') +
+      '</span>';
+
+    headBtn.addEventListener('click', function () {
+      var nextCollapsed = !card.classList.contains('collapsed');
+      state.qaCollapsed[qid] = nextCollapsed;
+      card.classList.toggle('collapsed', nextCollapsed);
+      headBtn.setAttribute('aria-expanded', nextCollapsed ? 'false' : 'true');
+      headBtn.title = nextCollapsed ? '点击展开提问详情' : '点击折叠提问详情';
+      var chev = headBtn.querySelector('.qa-chevron');
+      if (chev) chev.textContent = nextCollapsed ? '▸' : '▾';
+    });
+    card.appendChild(headBtn);
+
+    var body = document.createElement('div');
+    body.className = 'card-body qa-body';
+
+    questions.forEach(function (q, qIdx) {
+      var block = document.createElement('div');
+      block.className = 'qa-item';
+      block.setAttribute('data-q-index', String(qIdx + 1));
+
+      var qHeader = document.createElement('div');
+      qHeader.className = 'qa-q-header';
+      var multiBadge = q.is_multi_select ? '<span class="qa-multi-badge">多选</span>' : '<span class="qa-single-badge">单选</span>';
+      var qParsed = window.AgyMathMarkdown.renderMarkdownWithMath(q.question || '');
+      qHeader.innerHTML =
+        '<div class="qa-q-meta"><span class="qa-q-num">Q' + (qIdx + 1) + '</span>' + multiBadge + '</div>' +
+        '<div class="qa-q-text">' + qParsed.html + '</div>';
+      block.appendChild(qHeader);
+
+      var opts = Array.isArray(q.options) ? q.options : [];
+      if (opts.length > 0 || !isDone) {
+        var optList = document.createElement('ol');
+        optList.className = 'qa-options';
+        opts.forEach(function (opt, oIdx) {
+          var isRec = /^\(Recommended\)\s*/i.test(opt);
+          var cleanOpt = isRec ? stripRecommendedPrefix(opt) : opt;
+          var chosen = isDone && isOptionChosen(opt, q.answer, q.is_multi_select);
+          var optParsed = window.AgyMathMarkdown.renderMarkdownWithMath(cleanOpt);
+          var numStr = String(oIdx + 1);
+
+          var li = document.createElement('li');
+          li.className = 'qa-option' + (chosen ? ' chosen' : '') + (q.is_multi_select ? ' multi' : '');
+          li.setAttribute('data-opt-index', numStr);
+          li.setAttribute('data-orig-idx', numStr);
+          li.innerHTML =
+            '<span class="qa-opt-idx">' + (chosen ? '✓' : numStr) + '</span>' +
+            '<div class="qa-opt-content">' +
+              (isRec ? '<span class="qa-rec-badge">推荐</span>' : '') +
+              '<div class="qa-opt-text">' + optParsed.html + '</div>' +
+            '</div>';
+          optList.appendChild(li);
+        });
+
+        if (!isDone) {
+          var writeIdx = String(opts.length + 1);
+          var wLi = document.createElement('li');
+          wLi.className = 'qa-option qa-writein' + (q.is_multi_select ? ' multi' : '');
+          wLi.setAttribute('data-opt-index', writeIdx);
+          wLi.setAttribute('data-orig-idx', writeIdx);
+          wLi.innerHTML =
+            '<span class="qa-opt-idx">' + writeIdx + '</span>' +
+            '<div class="qa-opt-content"><div class="qa-opt-text">自定义输入 (Write-in...)</div></div>';
+          optList.appendChild(wLi);
+        }
+
+        block.appendChild(optList);
+      }
+
+      if (isDone && q.answer) {
+        var ansBox = document.createElement('div');
+        ansBox.className = 'qa-answer-box';
+        var ansParsed = window.AgyMathMarkdown.renderMarkdownWithMath(q.answer);
+        ansBox.innerHTML = '<span class="qa-answer-label">已回答</span><div class="qa-answer-text">' + ansParsed.html + '</div>';
+        block.appendChild(ansBox);
+      } else if (isDone && !q.answer && !msg.answer_raw) {
+        var emptyBox = document.createElement('div');
+        emptyBox.className = 'qa-answer-box qa-answer-empty';
+        emptyBox.innerHTML = '<span class="qa-answer-label">未选择</span><div class="qa-answer-text">终端提交时未勾选选项或已跳过此题</div>';
+        block.appendChild(emptyBox);
+      }
+
+      body.appendChild(block);
+    });
+
+    if (isDone && msg.answer_raw) {
+      var rawBox = document.createElement('div');
+      rawBox.className = 'qa-answer-box';
+      rawBox.innerHTML = '<span class="qa-answer-label">结果</span><div class="qa-answer-text">' + window.AgyMathMarkdown.escapeHtml(msg.answer_raw) + '</div>';
+      body.appendChild(rawBox);
+    }
+
+    if (!isDone) {
+      var foot = document.createElement('div');
+      foot.className = 'qa-hint';
+      foot.textContent = '请在终端中选择或输入回答，完成后此提问将自动折叠';
+      body.appendChild(foot);
+    }
+
+    card.appendChild(body);
+    return card;
+  }
+
   function renderFeed() {
     var snap = state.snapshot;
     if (!snap || !snap.messages || snap.messages.length === 0) {
@@ -429,6 +705,21 @@
     var renderedCards = 0;
 
     snap.messages.forEach(function (msg) {
+      if (msg.role === 'question') {
+        if (state.formulasOnly && msg.completed) {
+          var combined = (msg.questions || []).map(function (q) {
+            return (q.question || '') + '\n' + (q.options || []).join('\n');
+          }).join('\n');
+          var qCheck = window.AgyMathMarkdown.renderMarkdownWithMath(combined);
+          if (qCheck.mathCount === 0 && qCheck.mermaidCount === 0) {
+            return;
+          }
+        }
+        frag.appendChild(renderQuestionCard(msg));
+        renderedCards += 1;
+        return;
+      }
+
       var parsed = window.AgyMathMarkdown.renderMarkdownWithMath(msg.content || '');
       var hasMedia = (msg.media && msg.media.length > 0) || /<img\b/i.test(parsed.html) || parsed.mermaidCount > 0;
       if (state.formulasOnly && parsed.mathCount === 0 && !hasMedia) {
@@ -492,6 +783,9 @@
     } else {
       feedEl.appendChild(frag);
       renderMermaidBlocks();
+      if (state.qaFocus) {
+        applyQaFocusUI(state.qaFocus);
+      }
     }
 
     if (state.autoScroll) {
@@ -555,12 +849,25 @@
     es.addEventListener('update', function (ev) {
       try {
         var snap = JSON.parse(ev.data);
+        if (snap.active_conv !== state.activeConvId) {
+          state.activeConvId = snap.active_conv || '';
+          state.qaStatus = {};
+          state.qaCollapsed = {};
+          state.qaFocus = null;
+        }
         state.snapshot = snap;
+        state.qaFocus = (snap.qa_focus && snap.qa_focus.qa_id) ? snap.qa_focus : null;
         applyTopmostUI(snap.topmost);
+        applyLayoutUI(snap.layout);
         updateMetricsUI(snap.metrics);
         updateConversations(snap);
         updateClipboardBanner(snap.clipboard);
         renderFeed();
+      } catch (e) {}
+    });
+    es.addEventListener('qa_focus', function (ev) {
+      try {
+        applyQaFocusUI(JSON.parse(ev.data));
       } catch (e) {}
     });
     es.addEventListener('metrics', function (ev) {
@@ -572,6 +879,12 @@
       try {
         var d = JSON.parse(ev.data);
         applyTopmostUI(d.topmost);
+      } catch (e) {}
+    });
+    es.addEventListener('layout', function (ev) {
+      try {
+        var d = JSON.parse(ev.data);
+        applyLayoutUI(d.layout);
       } catch (e) {}
     });
     es.addEventListener('clipboard', function (ev) {
