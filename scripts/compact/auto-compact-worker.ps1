@@ -378,7 +378,7 @@ if ($pidToUse -le 0) {
 
 $beforeCp = Get-CheckpointCount $transcript
 
-function Invoke-ConsoleInjector([int]$targetPid, [string]$textValue, [int]$enters, [int]$cDelay, [string]$altKey = '') {
+function Invoke-ConsoleInjector([int]$targetPid, [string]$textValue, [int]$enters, [int]$cDelay, [string]$altKey = '', [switch]$Escape) {
     $injector = CfgVal 'compact' 'injector_script' (Join-Path $scriptsRoot 'injector\send-console-input.ps1')
     if (-not (Test-Path $injector)) {
         return $null
@@ -397,6 +397,9 @@ function Invoke-ConsoleInjector([int]$targetPid, [string]$textValue, [int]$enter
     if ($altKey) {
         $argStr += ' -AltKey "' + $altKey + '"'
     }
+    if ($Escape) {
+        $argStr += ' -Escape'
+    }
     return (Start-Process -FilePath 'powershell.exe' -ArgumentList $argStr -WindowStyle Hidden -Wait -PassThru)
 }
 
@@ -404,6 +407,15 @@ if ($DryRun) {
     Write-CompactLog ('dry-run: would inject cmd="' + $cmdText + '" enters=' + $enterCount + ' pid=' + $pidToUse + ' source=' + $pidSource + ' conv=' + $convId + ' req=' + $reqId + ' resume="' + $resumeText + '"')
 }
 else {
+    $cmdLogPath = ''
+    if ($req.log_file -and (Test-Path ([string]$req.log_file))) {
+        $cmdLogPath = [string]$req.log_file
+    }
+    elseif ($regSession.watched_log -and (Test-Path $regSession.watched_log)) {
+        $cmdLogPath = [string]$regSession.watched_log
+    }
+    $cmdLogCursor = if ($cmdLogPath) { [int64](Get-Item $cmdLogPath -ErrorAction SilentlyContinue).Length } else { -1 }
+
     $p = Invoke-ConsoleInjector -targetPid $pidToUse -textValue $cmdText -enters $enterCount -cDelay $charDelay
     if (-not $p) {
         Write-CompactLog ('aborted req=' + $reqId + ' reason=injector_not_found')
@@ -413,6 +425,45 @@ else {
     if ($p.ExitCode -ne 0) {
         Write-CompactLog ('aborted post-inject steps req=' + $reqId + ' reason=injector_failed exit=' + $p.ExitCode)
         exit 1
+    }
+
+    # Verify CLI accepted the command; if swallowed by an open overlay (e.g. /usage, /context), send Esc and retry
+    if ($cmdLogPath -and $cmdLogCursor -ge 0) {
+        $cmdAcceptPat = 'HandleUserInput called with text:|(Forwarding|Sending) user message to conversation '
+        $cmdSeen = ''
+        $cmdAccepted = $false
+        $waitAccept = {
+            param([int]$ms)
+            $dl = (Get-Date).AddMilliseconds($ms)
+            while ((Get-Date) -lt $dl) {
+                if (-not (Get-Process -Id $pidToUse -ErrorAction SilentlyContinue)) { return $true }
+                $cmdSeen += Read-LogDelta -logPath $cmdLogPath -offsetRef ([ref]$cmdLogCursor)
+                if ($cmdSeen -match $cmdAcceptPat) { return $true }
+                if ((Get-CheckpointCount $transcript) -gt $beforeCp) { return $true }
+                Start-Sleep -Milliseconds 180
+            }
+            return $false
+        }
+        $cmdAccepted = & $waitAccept 1400
+        if (-not $cmdAccepted) {
+            for ($escAttempt = 1; $escAttempt -le 2; $escAttempt++) {
+                if (-not (Get-Process -Id $pidToUse -ErrorAction SilentlyContinue)) { $cmdAccepted = $true; break }
+                Write-CompactLog ('cmd="' + $cmdText + '" not acknowledged in cli log (possible open overlay such as /usage); sending Esc and retrying attempt=' + $escAttempt + '/2 pid=' + $pidToUse + ' req=' + $reqId)
+                Invoke-ConsoleInjector -targetPid $pidToUse -textValue '' -enters 0 -cDelay 0 -Escape | Out-Null
+                Start-Sleep -Milliseconds 250
+                $rpCmd = Invoke-ConsoleInjector -targetPid $pidToUse -textValue $cmdText -enters $enterCount -cDelay $charDelay
+                if ($rpCmd -and $rpCmd.ExitCode -eq 0) {
+                    $cmdAccepted = & $waitAccept 1500
+                    if ($cmdAccepted) {
+                        Write-CompactLog ('cmd="' + $cmdText + '" accepted after Esc overlay dismissal attempt=' + $escAttempt + ' pid=' + $pidToUse + ' req=' + $reqId)
+                        break
+                    }
+                }
+            }
+            if (-not $cmdAccepted) {
+                Write-CompactLog ('cmd="' + $cmdText + '" still unacknowledged in cli log after Esc retries pid=' + $pidToUse + ' req=' + $reqId)
+            }
+        }
     }
 }
 

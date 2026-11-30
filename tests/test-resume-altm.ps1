@@ -89,6 +89,7 @@ public class MockCliConsole {
         INPUT_RECORD[] buf = new INPUT_RECORD[32];
         StringBuilder curLine = new StringBuilder();
         string queuedMsg = null;
+        bool overlayOpen = (mode == "usage_overlay");
         DateTime deadline = DateTime.UtcNow.AddSeconds(25);
 
         while (DateTime.UtcNow < deadline) {
@@ -98,6 +99,19 @@ public class MockCliConsole {
                 if (buf[i].EventType != 1) continue;
                 var k = buf[i].KeyEvent;
                 if (k.bKeyDown == 0) continue;
+
+                if (k.wVirtualKeyCode == 0x1B || k.UnicodeChar == '\x1b') {
+                    AppendLine(eventsLogPath, "ESC");
+                    if (overlayOpen) {
+                        overlayOpen = false;
+                        curLine.Clear();
+                        AppendLine(eventsLogPath, "OVERLAY_DISMISSED_ESC");
+                    }
+                    continue;
+                }
+                if (overlayOpen) {
+                    continue;
+                }
 
                 bool altPressed = (k.dwControlKeyState & 0x0003) != 0;
                 if (altPressed && (k.wVirtualKeyCode == 0x4D || char.ToLowerInvariant(k.UnicodeChar) == 'm')) {
@@ -278,6 +292,32 @@ try {
     }
     Assert-True ($w4.ExitCode -eq 0 -and ($w4Text -match 'auto-resume queued \(queued_in_cli_log\); sent Alt\+M immediate-flush attempt=1')) 'T4a: worker detected queued state and sent Alt+M immediate-flush'
     Assert-True (($ev4Text -match 'ALT_M') -and ($cli4Text -match 'Forwarding user message to conversation ' + [regex]::Escape($conv4)) -and ($w4Text -match 'auto-resume flushed immediately via Alt\+M attempt=1')) 'T4b: mock CLI received real Alt+M, flushed queued prompt, and worker confirmed delivery'
+
+    Write-Output '=== TEST 5: Open /usage overlay swallows /compact -> worker sends Esc and retries cleanly ==='
+    $conv5 = 'aaaaaaa4-4444-4444-8444-444444444444'
+    $tr5   = Join-Path $testDir 'tr5.jsonl'
+    $cli5  = Join-Path $testDir 'cli5.log'
+    $ev5   = Join-Path $testDir 'ev5.log'
+    $req5  = Join-Path $testDir 'req5.json'
+    $wlog5 = Join-Path $testDir 'wlog5.log'
+    Set-Content -Path $tr5 -Value '{"type":"USER_INPUT","content":"before"}' -Encoding UTF8
+    Set-Content -Path $cli5 -Value '' -Encoding UTF8
+    $p5 = Start-MockCli 'usage_overlay' $conv5 $tr5 $cli5 $ev5
+    @{
+        request_id = 'eofcmp-test-overlay-05'; conversation_id = $conv5; transcript_path = $tr5;
+        log_file = $cli5; command = '/compact'; resume_prompt = '';
+        delay_seconds = 0; enter_count = 1; created_at = [DateTimeOffset]::UtcNow.ToString('o')
+    } | ConvertTo-Json | Set-Content -Path $req5 -Encoding UTF8
+    $w5 = Start-Process -FilePath 'powershell.exe' -ArgumentList @(
+        '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $workerScript,
+        '-RequestFile', $req5, '-OutLog', $wlog5, '-StateFile', (Join-Path $testDir 'st5.json'),
+        '-TargetProcessId', $p5.Id, '-TargetProcessName', 'powershell', '-AlreadyIdle', '-Force'
+    ) -WindowStyle Hidden -Wait -PassThru
+    $w5Text  = if (Test-Path $wlog5) { Get-Content $wlog5 -Raw } else { '' }
+    $ev5Text = if (Test-Path $ev5)   { Get-Content $ev5 -Raw }   else { '' }
+    $tr5Text = if (Test-Path $tr5)   { Get-Content $tr5 -Raw }   else { '' }
+    Assert-True ($w5.ExitCode -eq 0 -and ($w5Text -match 'sending Esc and retrying attempt=1/2') -and ($w5Text -match 'accepted after Esc overlay dismissal attempt=1')) 'T5a: worker detected swallowed /compact, sent Esc to dismiss /usage overlay, and retried cleanly'
+    Assert-True (($ev5Text -match 'OVERLAY_DISMISSED_ESC') -and ($ev5Text -match 'LINE:/compact') -and ($tr5Text -match '"type":"CHECKPOINT"')) 'T5b: mock CLI dismissed overlay on Esc, accepted retried /compact, and wrote CHECKPOINT'
 
     Write-Output ('=== RESUME & ALT+M TESTS SUMMARY: PASS=' + $pass + ' FAIL=' + $fail + ' ===')
     if ($fail -gt 0) { exit 1 }

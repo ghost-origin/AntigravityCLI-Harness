@@ -23,6 +23,13 @@ param(
     [int]$TargetProcessId = 0,
     [string]$TargetProcessName = 'agy',
     [int]$RequestTtlSeconds = 600,
+    [string]$QuotaTimerDir = '',
+    [string]$QuotaStatusDir = '',
+    [int]$QuotaBufferSeconds = -1,
+    [int]$QuotaMaxWaitMinutes = -1,
+    [string]$QuotaProbeCommands = '',
+    [string]$QuotaResumePrompt = '',
+    [int]$QuotaProbeWaitMs = 2200,
     [switch]$DryRun
 )
 
@@ -76,6 +83,40 @@ if (-not $PidFile) {
 }
 if (-not $RegistryDir) {
     $RegistryDir = CfgVal 'watchdog' 'registry_dir' (Join-Path $repoRoot 'logs\watchdogs')
+}
+$script:quotaEnabled = ((CfgVal 'quota' 'enabled' 'true').ToLowerInvariant() -notin @('0', 'false', 'no', 'off'))
+if (-not $QuotaTimerDir) {
+    $QuotaTimerDir = CfgVal 'quota' 'timer_dir' (Join-Path $repoRoot 'tmp\quota_timers')
+}
+if (-not $QuotaStatusDir) {
+    $QuotaStatusDir = CfgVal 'quota' 'status_dir' $RegistryDir
+}
+if ($QuotaBufferSeconds -lt 0) {
+    try { $QuotaBufferSeconds = [int](CfgVal 'quota' 'buffer_seconds' '120') } catch { $QuotaBufferSeconds = 120 }
+}
+if ($QuotaMaxWaitMinutes -le 0) {
+    try { $QuotaMaxWaitMinutes = [int](CfgVal 'quota' 'max_wait_minutes' '360') } catch { $QuotaMaxWaitMinutes = 360 }
+}
+if (-not $QuotaProbeCommands) {
+    $QuotaProbeCommands = CfgVal 'quota' 'probe_commands' 'usage,context'
+}
+if (-not $QuotaResumePrompt) {
+    $QuotaResumePrompt = CfgVal 'quota' 'resume_prompt' 'continue the current work'
+}
+$script:quotaProbeCmdList = @(
+    $QuotaProbeCommands -split ',' |
+    ForEach-Object {
+        $c = $_.Trim()
+        if ($c) {
+            $c = $c -replace '^\\+', '/'
+            if (-not $c.StartsWith('/')) { $c = '/' + $c }
+            $c
+        }
+    } | Where-Object { $_ }
+)
+$quotaHelperPath = Join-Path $PSScriptRoot 'quota-resume-helpers.ps1'
+if (Test-Path $quotaHelperPath) {
+    . $quotaHelperPath
 }
 if (-not $WatchedLogPath -and -not (Test-Path $LogDir)) {
     Write-Output ((Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + ' log dir not found: ' + $LogDir)
@@ -281,16 +322,16 @@ function Update-MyAgyPid {
 
 function Extract-ConversationIdFromLine([string]$line) {
     if (-not $line) { return '' }
-    if ($line -match 'Stream completed for ([^,\s]+), clearing ResponsePending') {
-        return $Matches[1]
-    }
-    if ($line -match '(?:Resuming conversation|Streaming conversation|Starting conversation update stream for|Continuing last-used conversation[^:]*:|Forwarding user message to conversation|Sending user message to conversation|Created (?:new )?conversation|Switching to conversation|Full redraw completed .* for conversation)\s+([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})') {
+    # Only match main interactive TUI conversation events (exclude subagent stream lines)
+    if ($line -match '(?:Resuming conversation|Streaming conversation|Continuing last-used conversation[^:]*:|Forwarding user message to conversation|Sending user message to conversation|Created (?:new )?conversation|Switching to conversation|Full redraw completed .* for conversation)\s+([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})') {
         return $Matches[1]
     }
     return ''
 }
 
 function Sync-ConvFromHookBindings {
+    # Do not overwrite an already-bound main conversation (avoids subagents hijacking the tab binding)
+    if ($script:myConvId) { return $false }
     if ($script:myAgyPid -le 0 -or -not $RegistryDir -or -not (Test-Path $RegistryDir)) { return $false }
     $bestConv = ''
     $bestTs = [DateTimeOffset]::MinValue
@@ -593,6 +634,171 @@ function Test-AndDispatchReadyCompact([switch]$IncludePendingForOwner) {
 $logOffset = (Get-Item $latest.FullName).Length
 $lineCarry = ''
 
+function Resolve-QuotaTargetPid {
+    Update-MyAgyPid | Out-Null
+    if ($script:myAgyPid -gt 0 -and (Get-Process -Id $script:myAgyPid -ErrorAction SilentlyContinue)) {
+        return $script:myAgyPid
+    }
+    if ($ParentPid -le 0) {
+        $allTargets = @(Get-Process -Name $script:targetProcShort -ErrorAction SilentlyContinue)
+        if ($allTargets.Count -eq 1) { return [int]$allTargets[0].Id }
+    }
+    return 0
+}
+
+function Get-QuotaInjectorLogOverride {
+    $outDir = Split-Path $OutLog -Parent
+    $defDir = Split-Path (CfgVal 'watchdog' 'out_log' (Join-Path $repoRoot 'logs\agy_watchdog.log')) -Parent
+    if ($outDir -and $defDir -and ($outDir -ine $defDir)) {
+        return (Join-Path $outDir 'send_console_input.log')
+    }
+    return ''
+}
+
+function Get-OwnedQuotaTimerPath {
+    if (-not $script:quotaEnabled -or -not $QuotaTimerDir -or -not (Test-Path $QuotaTimerDir)) { return '' }
+    if ($script:myConvId) {
+        $p = Get-QuotaTimerPath -TimerDir $QuotaTimerDir -ConvId $script:myConvId
+        if (Test-Path $p) { return $p }
+    }
+    if ($script:myAgyPid -gt 0) {
+        foreach ($f in (Get-ChildItem -Path $QuotaTimerDir -Filter '*.json' -File -ErrorAction SilentlyContinue)) {
+            try {
+                $obj = Get-Content -Path $f.FullName -Raw -Encoding UTF8 | ConvertFrom-Json
+                if ($obj -and $obj.target_pid -and ([int]$obj.target_pid -eq $script:myAgyPid)) {
+                    if (-not $script:myConvId -or -not $obj.conversation_id -or ([string]$obj.conversation_id -eq $script:myConvId)) {
+                        return $f.FullName
+                    }
+                }
+            } catch {}
+        }
+    }
+    return ''
+}
+
+function Test-HasScheduledQuotaTimer {
+    $tp = Get-OwnedQuotaTimerPath
+    if (-not $tp) { return $false }
+    try {
+        $obj = Get-Content -Path $tp -Raw -Encoding UTF8 | ConvertFrom-Json
+        return ($obj -and ([string]$obj.status -eq 'scheduled'))
+    } catch { return $false }
+}
+
+function Cancel-OwnQuotaTimer([string]$reason) {
+    $tp = Get-OwnedQuotaTimerPath
+    if (-not $tp) { return }
+    Remove-Item -Path $tp -Force -ErrorAction SilentlyContinue
+    Write-WatchLog ('cancelled quota resume timer ' + (Split-Path $tp -Leaf) + ' (reason=' + $reason + ')')
+}
+
+function Schedule-QuotaResume([string]$triggerText, [string]$triggerSource) {
+    if (-not $script:quotaEnabled) { return }
+    if (-not (Get-Command Parse-QuotaResetTime -ErrorAction SilentlyContinue)) { return }
+    $injectPid = Resolve-QuotaTargetPid
+    $nowUtc = [DateTimeOffset]::UtcNow
+
+    # Tier 1: Direct parse from error/log text
+    $resolved = Parse-QuotaResetTime -Text $triggerText -NowUtc $nowUtc -MaxWaitMinutes $QuotaMaxWaitMinutes
+    $srcLabel = if ($resolved.ok) { $triggerSource + '_' + $resolved.status } else { '' }
+
+    # Tier 2: Official /statusline JSON telemetry cache
+    if (-not $resolved.ok -and $resolved.status -ne 'exceeds_max_wait') {
+        $stRes = Get-StatuslineQuotaReset -StatusDir $QuotaStatusDir -ConvId $script:myConvId -NowUtc $nowUtc -MaxWaitMinutes $QuotaMaxWaitMinutes
+        if ($stRes.ok -or $stRes.status -eq 'exceeds_max_wait') {
+            $resolved = $stRes
+            $srcLabel = $stRes.status
+        }
+    }
+
+    # Tier 3: Pure-text CONIN$/CONOUT$ probe via /usage (fallback /context)
+    if (-not $resolved.ok -and $resolved.status -ne 'exceeds_max_wait' -and $injectPid -gt 0 -and $script:quotaProbeCmdList.Count -gt 0) {
+        $injScript = Join-Path $scriptsRoot 'injector\send-console-input.ps1'
+        $scrScript = Join-Path $scriptsRoot 'injector\read-console-screen.ps1'
+        $injLog    = Get-QuotaInjectorLogOverride
+        Write-WatchLog ('probing quota reset time via console commands [' + ($script:quotaProbeCmdList -join ', ') + '] pid=' + $injectPid)
+        $pr = Invoke-ConsoleQuotaProbe -TargetPid $injectPid -ProbeCommands $script:quotaProbeCmdList `
+            -InjectorScript $injScript -ScreenReaderScript $scrScript -CliLogPath $latest.FullName `
+            -ProbeWaitMs $QuotaProbeWaitMs -MaxWaitMinutes $QuotaMaxWaitMinutes -InjectorLogFile $injLog
+        if ($pr.ok -or $pr.status -eq 'exceeds_max_wait') {
+            $resolved = $pr
+            $srcLabel = 'console_probe(' + $pr.command + ':' + $pr.status + ')'
+        }
+    }
+
+    if ($resolved.status -eq 'exceeds_max_wait') {
+        Write-WatchLog ('quota reset exceeds max_wait_minutes=' + $QuotaMaxWaitMinutes + ' (likely weekly cap); skipping auto-resume timer')
+        Cancel-OwnQuotaTimer 'exceeds_max_wait'
+        return
+    }
+    if (-not $resolved.ok) {
+        Write-WatchLog ('quota exhaustion detected (' + $triggerSource + ') but reset time could not be parsed; timer not scheduled')
+        return
+    }
+
+    $resetAt = $resolved.reset_at.ToUniversalTime()
+    $fireAt  = $resetAt.AddSeconds($QuotaBufferSeconds)
+    $waitSec = [int][Math]::Max(0, [Math]::Ceiling(($fireAt - [DateTimeOffset]::UtcNow).TotalSeconds))
+    $timerPath = Get-QuotaTimerPath -TimerDir $QuotaTimerDir -ConvId $script:myConvId
+    $timerObj = [ordered]@{
+        timer_id        = 'quota-' + (Get-Date -Format 'yyyyMMdd_HHmmss') + '-' + (Get-Random -Minimum 1000 -Maximum 9999)
+        conversation_id = $script:myConvId
+        target_pid      = $injectPid
+        detected_at     = $nowUtc.ToString('o')
+        reset_at        = $resetAt.ToString('o')
+        buffer_seconds  = $QuotaBufferSeconds
+        fire_at         = $fireAt.ToString('o')
+        source          = $srcLabel
+        resume_prompt   = $QuotaResumePrompt
+        status          = 'scheduled'
+    }
+    Save-QuotaTimerFile -Path $timerPath -Obj $timerObj
+    Write-WatchLog ('scheduled quota resume timer: conv=' + $script:myConvId + ' pid=' + $injectPid +
+        ' reset_at=' + $resetAt.ToString('o') + ' buffer=' + $QuotaBufferSeconds + 's fire_at=' + $fireAt.ToString('o') +
+        ' wait=' + $waitSec + 's source=' + $srcLabel)
+}
+
+function Test-AndProcessQuotaTimer {
+    $tp = Get-OwnedQuotaTimerPath
+    if (-not $tp) { return }
+    try {
+        $obj = Get-Content -Path $tp -Raw -Encoding UTF8 | ConvertFrom-Json
+        if (-not $obj) { return }
+        $st = [string]$obj.status
+        if ($st -eq 'pending_probe') {
+            $excerpt = if ($obj.error_excerpt) { [string]$obj.error_excerpt } else { '' }
+            Remove-Item -Path $tp -Force -ErrorAction SilentlyContinue
+            Schedule-QuotaResume -triggerText $excerpt -triggerSource 'stop_hook'
+            return
+        }
+        if ($st -ne 'scheduled' -or -not $obj.fire_at) { return }
+        $fireAt = [DateTimeOffset]::Parse([string]$obj.fire_at).ToUniversalTime()
+        if ([DateTimeOffset]::UtcNow -lt $fireAt) { return }
+
+        Remove-Item -Path $tp -Force -ErrorAction SilentlyContinue
+        $resumePrompt = if ($obj.resume_prompt) { [string]$obj.resume_prompt } else { $QuotaResumePrompt }
+        $injectPid = 0
+        if ($obj.target_pid -and [int]$obj.target_pid -gt 0 -and (Get-Process -Id ([int]$obj.target_pid) -ErrorAction SilentlyContinue)) {
+            $injectPid = [int]$obj.target_pid
+        }
+        if ($injectPid -le 0) { $injectPid = Resolve-QuotaTargetPid }
+        if ($injectPid -le 0) {
+            Write-WatchLog ('quota resume timer fired but no verified target process running; aborted timer=' + $obj.timer_id)
+            return
+        }
+        if ($DryRun) {
+            Write-WatchLog ('dry-run: quota resume timer fired; would send prompt="' + $resumePrompt + '" to pid=' + $injectPid)
+            return
+        }
+        $injScript = Join-Path $scriptsRoot 'injector\send-console-input.ps1'
+        $injLog    = Get-QuotaInjectorLogOverride
+        $deliv = Invoke-QuotaResumeDelivery -TargetPid $injectPid -ResumePrompt $resumePrompt -ConvId $script:myConvId `
+            -InjectorScript $injScript -CliLogPath $latest.FullName -InjectorLogFile $injLog
+        Write-WatchLog ('quota resume timer fired: sent prompt="' + $resumePrompt + '" to pid=' + $injectPid +
+            ' ok=' + $deliv.ok + ' exit=' + $deliv.exit_code + ' flushed_altm=' + $deliv.flushed_altm + ' timer=' + $obj.timer_id)
+    } catch {}
+}
+
 try {
 while ($true) {
     # 0. Exit cleanly if parent shell vanished; refresh target PID, conversation binding, and heartbeat
@@ -605,8 +811,9 @@ while ($true) {
         try { Write-PidHeartbeat $latest.FullName } catch {}
     }
 
-    # 1. Check dispatch_ready compact requests strictly owned by this watchdog
+    # 1. Check dispatch_ready compact requests & per-conversation quota resume timers strictly owned by this watchdog
     Test-AndDispatchReadyCompact
+    Test-AndProcessQuotaTimer
 
     # 2. Non-blocking tail of cli-*.log
     $newLines = @()
@@ -646,11 +853,15 @@ while ($true) {
         if ($uText -eq '/compact') {
             Write-WatchLog 'compact command observed in cli log'
         }
+        elseif (($script:quotaProbeCmdList -contains $uText) -or ($uText -eq $QuotaResumePrompt)) {
+            Write-WatchLog ('quota probe/resume input observed: ' + $uText)
+        }
         elseif ($uText -ne $Prompt) {
             Write-WatchLog 'manual user input; reset auto-continue counter'
             $continues = 0
             $done = $false
             $eofSeenThisTurn = $false
+            Cancel-OwnQuotaTimer 'manual_user_input'
         }
         continue
     }
@@ -668,6 +879,7 @@ while ($true) {
 
     if ($line -match 'TASK_DONE') {
         $done = $true
+        Cancel-OwnQuotaTimer 'task_done'
         Write-WatchLog 'done marker seen'
     }
 
@@ -735,6 +947,16 @@ while ($true) {
         Test-AndDispatchReadyCompact -IncludePendingForOwner
     }
 
+    if ($script:quotaEnabled -and (Get-Command Test-IsQuotaExhaustedLine -ErrorAction SilentlyContinue) -and (Test-IsQuotaExhaustedLine $line)) {
+        if (-not (Test-HasScheduledQuotaTimer)) {
+            Write-WatchLog ('quota exhaustion detected in cli log: ' + $line)
+            Schedule-QuotaResume -triggerText $line -triggerSource 'cli_log'
+        }
+        $eofSeenThisTurn = $false
+        $currentAttempt = 0
+        continue
+    }
+
     if ($line -match 'Run: attempt (\d+) failed') {
         $currentAttempt = [int]$Matches[1]
         Write-WatchLog ('attempt ' + $currentAttempt + '/' + $Threshold)
@@ -748,6 +970,12 @@ while ($true) {
     }
 
     if ($trigger -and -not $done) {
+        if (Test-HasScheduledQuotaTimer) {
+            Write-WatchLog 'skipping immediate auto-continue because quota resume timer is active'
+            $trigger = $false
+            $currentAttempt = 0
+            continue
+        }
         $ownReqPath = if ($script:myConvId -and $CompactRequestDir) { Join-Path $CompactRequestDir ((Sanitize-ConvId $script:myConvId) + '.json') } else { $CompactRequestFile }
         if ($continues -ge $MaxContinues) {
             Write-WatchLog ('max auto-continues reached: ' + $continues)

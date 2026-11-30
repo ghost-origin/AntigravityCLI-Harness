@@ -7,7 +7,7 @@
 | 文件 | 作用 |
 | :--- | :--- |
 | `request-compact.ps1` | 压缩请求下发入口。传入 `-ConversationId` 时默认写入按会话隔离的 `tmp/compact_requests/<conversation_id>.json`，从 `logs/watchdogs/` 自动解析归属 watchdog、目标 `target_pid` 与 `watched_log` 偏移；watchdog 在线时采用 `queue` 模式入队，离线时采用 `direct` 模式直接拉起 worker。 |
-| `auto-compact-worker.ps1` | 压缩执行器。通过 `Move-Item` 原子认领请求文件防止双触发，按会话维度校验 `logs/auto_compact_state.json` 硬冷却，默认冷却时间为 120 秒。目标进程按 `-TargetProcessId`、请求 `target_pid`、`logs/watchdogs/` 注册表与进程命令行逐级解析；存在多个未映射 `agy` 进程时直接 fail-closed 中止，拒绝盲猜最新进程。压缩完成后检查 `CHECKPOINT` 之后的会话活跃态：若后台任务唤醒等事件已使会话自动恢复，自动 EOF 续跑会主动跳过，避免向繁忙会话注入冗余提示词并滞留在输入框队列中；若需注入续跑提示词，则会结合 `cli-*.log` 与 `transcript.jsonl` 校验消息是否立即转发，检测到被 CLI 放入队列等待 `alt+m` 时自动发送原生 `Alt+M` 完成立即发送。 |
+| `auto-compact-worker.ps1` | 压缩执行器。通过 `Move-Item` 原子认领请求文件防止双触发，按会话维度校验 `logs/auto_compact_state.json` 硬冷却，默认冷却时间为 120 秒。目标进程按 `-TargetProcessId`、请求 `target_pid`、`logs/watchdogs/` 注册表与进程命令行逐级解析；存在多个未映射 `agy` 进程时直接 fail-closed 中止，拒绝盲猜最新进程。注入 `/compact` 后会结合 `cli-*.log` 确认 CLI 是否接收输入，若因终端打开着 `/usage` 或 `/context` 等交互浮层导致按键被吞，自动发送 `Esc` 关闭浮层并重试注入。压缩完成后检查 `CHECKPOINT` 之后的会话活跃态：若后台任务唤醒等事件已使会话自动恢复，自动 EOF 续跑会主动跳过，避免向繁忙会话注入冗余提示词并滞留在输入框队列中；若需注入续跑提示词，则会结合 `cli-*.log` 与 `transcript.jsonl` 校验消息是否立即转发，检测到被 CLI 放入队列等待 `alt+m` 时自动发送原生 `Alt+M` 完成立即发送。 |
 
 ## 上下游关系
 
