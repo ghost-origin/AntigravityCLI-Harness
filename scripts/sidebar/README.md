@@ -6,11 +6,13 @@
 
 | 文件 | 作用 |
 | :--- | :--- |
-| `transcript_watcher.py` | 解析 `transcript_full.jsonl`、`annotations/*.pbtxt` 与 `conversation_metadata.json`，提取会话概括标题、工作目录、回复正文与 `USER_INPUT.media` 贴图，并经 Win32 `ctypes` 轻量监听剪贴板图片。 |
-| `system_monitor.py` | 零依赖实时硬件监测：优先通过 `nvml.dll`（回退 `nvidia-smi`）采样 GPU 计算与显存利用率，通过 Win32 `GlobalMemoryStatusEx` 采样系统内存占用率。 |
-| `window_docker.py` | 启用 Per-Monitor V2 DPI 感知，基于 Win32 DWM 可见边框将 Windows Terminal 与 Edge 侧边窗融合为统一窗口，支持置顶开关联动与独立最小化、双向无漂移跟随、交界线保总宽拖拽、串流切分辨率自动重贴靠与标签页标题切换联动。 |
-| `sidebar_server.py` | 纯 Python 标准库 HTTP 与 SSE 服务，提供 `/api/events`、`/api/snapshot`、`/api/metrics`、`/api/topmost`、`/api/media`、`/api/dock`、`/api/open-terminal` 与 `/api/shutdown` 接口。 |
-| `launch-sidebar.ps1` | 启动本地微服与 Edge 应用窗并完成句柄贴靠，内置按终端窗口句柄的单实例复用保护。 |
+| `transcript_watcher.py` | 解析 `transcript_full.jsonl`、`annotations/*.pbtxt` 与 `conversation_metadata.json`，提取会话概括标题、工作目录、回复正文、`USER_INPUT.media` 贴图与 `ask_question` 交互提问卡片，并经 Win32 `ctypes` 轻量监听剪贴板图片。 |
+| `console_qa_sync.py` | 在存在待回答的 `ask_question` 时按需读取目标 `agy` 终端的 Win32 `CONOUT$` 可见屏内容，实时同步当前题目焦点、选中高亮项与多选勾选状态至侧边栏前端。 |
+| `system_monitor.py` | 零依赖实时硬件监测：优先通过 `nvml.dll` 并回退 `nvidia-smi` 采样 GPU 计算与显存利用率，通过 Win32 `GlobalMemoryStatusEx` 采样系统内存占用率。 |
+| `window_docker.py` | 启用 Per-Monitor V2 DPI 感知，基于 Win32 DWM 可见边框将 Windows Terminal 与 Edge 侧边窗融合为统一窗口，支持默认右侧停靠与终端上方竖直堆叠两种布局实时切换、置顶开关联动与独立最小化、双向无漂移跟随、交界线保总宽总高拖拽、串流切分辨率自动重贴靠与标签页标题切换联动。 |
+| `sidebar_server.py` | 纯 Python 标准库 HTTP 与 SSE 服务，提供 `/api/events`、`/api/snapshot`、`/api/metrics`、`/api/topmost`、`/api/layout`、`/api/media`、`/api/dock`、`/api/open-terminal` 与 `/api/shutdown` 接口。 |
+| `launch-sidebar.ps1` | 启动、重启或关闭本地微服与 Edge 应用窗并完成句柄贴靠，支持 `-Restart` 保留原终端句柄与单实例复用保护。 |
+| `request-sidebar.ps1` | 将 `/sidebar`、`/sidebar restart` 与 `/sidebar stop` 请求路由至交互桌面中的 `agy-watchdog.ps1` 代理执行并等待回执，避免非交互工具会话无法访问桌面窗口。 |
 | `fetch-vendor.ps1` | 幂等拉取或更新离线第三方前端库至 `vendor/`。 |
 
 ## 子目录导览

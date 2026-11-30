@@ -12,6 +12,7 @@ function agy-sidebar {
         [Alias('NoResizeTerminal')]
         [switch]$NoDock,
         [switch]$NoClipboard,
+        [switch]$Restart,
         [switch]$Stop
     )
     $cfg = if (Get-Command Get-HarnessConfig -ErrorAction SilentlyContinue) { Get-HarnessConfig -RepoRoot $GeminiHarnessRepo } else { @{} }
@@ -29,6 +30,7 @@ function agy-sidebar {
     if ($WidthRatio -gt 0) { $pass['WidthRatio'] = $WidthRatio }
     if ($NoDock) { $pass['NoDock'] = $true }
     if ($NoClipboard) { $pass['NoClipboard'] = $true }
+    if ($Restart) { $pass['Restart'] = $true }
     if ($Stop) { $pass['Stop'] = $true }
     & $launcher @pass
 }

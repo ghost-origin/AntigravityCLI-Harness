@@ -20,47 +20,31 @@ description: >-
 
 ## 2. 执行步骤
 
+`agy` 工具进程运行在非交互桌面会话中，直接在其子进程拉起 Edge 窗口会导致桌面句柄不可见或无法停靠。因此 `/sidebar` 通过交互桌面中的 `agy-watchdog.ps1` 代理执行，统一由 `<REPO_PATH>\scripts\sidebar\request-sidebar.ps1` 投递请求并等待回执。
+
 ### A. 打开或复用侧边栏（默认 `/sidebar`）
 
-使用 `run_command` 并设置 `BypassSandbox: true` 与 `IsDaemon: true` 运行以下命令，其中 `<conversation_id>` 替换为当前会话 ID，以确保侧边栏在回复结束后继续常驻直到用户手动关闭：
+将 `<conversation_id>` 替换为当前会话 ID，运行：
 
 ```powershell
-$stateFile = '<REPO_PATH>\tmp\sidebar_state_slash.json'
-$out = & '<REPO_PATH>\scripts\sidebar\launch-sidebar.ps1' -ConversationId '<conversation_id>' -StateFile $stateFile
-Write-Output $out
-if (($out -notlike 'REUSED:*') -and (Test-Path $stateFile)) {
-    $st = Get-Content $stateFile -Raw | ConvertFrom-Json
-    if ($st.pid) { Wait-Process -Id ([int]$st.pid) -ErrorAction SilentlyContinue }
-}
+& '<REPO_PATH>\scripts\sidebar\request-sidebar.ps1' -Action open -ConversationId '<conversation_id>'
 ```
-
-- 若输出以 `REUSED:` 开头，说明当前终端已有共享侧边栏且已自动切换到本会话，守护命令会立刻正常结束。
-- 若输出为 `http://127.0.0.1:<port>`，说明已拉起新侧边栏，并会在用户关闭侧边栏窗口时自动退出守护进程。
 
 ### B. 重启侧边栏（`/sidebar restart`）
 
-先执行关闭，再按步骤 A 重新拉起：
+将 `<conversation_id>` 替换为当前会话 ID，运行：
 
 ```powershell
-Get-ChildItem '<REPO_PATH>\tmp\sidebar_docks' -Filter 'dock_*.json' -ErrorAction SilentlyContinue | ForEach-Object {
-    try {
-        $d = Get-Content $_.FullName -Raw | ConvertFrom-Json
-        if ($d.url) {
-            $req = [System.Net.HttpWebRequest]::Create($d.url.TrimEnd('/') + '/api/shutdown')
-            $req.Method = 'POST'; $req.Timeout = 1500; $req.Proxy = [System.Net.GlobalProxySelection]::GetEmptyWebProxy(); $req.ContentLength = 0
-            $r = $req.GetResponse(); $r.Close()
-        }
-    } catch {}
-    Remove-Item $_.FullName -Force -ErrorAction SilentlyContinue
-}
+& '<REPO_PATH>\scripts\sidebar\request-sidebar.ps1' -Action restart -ConversationId '<conversation_id>'
 ```
+
+- 交互桌面中的 watchdog 会先通过 `/api/shutdown` 与 `WM_CLOSE` 彻底关闭旧侧边栏窗口与本地服务，保留原终端窗口句柄并重新拉起贴靠。
+- 若返回 `watchdog_timeout_or_outdated`，提示用户重新进入一次 `agy` 或在 PowerShell 中直接执行 `agy-sidebar -Restart`。
 
 ### C. 关闭侧边栏（`/sidebar stop`）
 
-调用 `run_command`（`BypassSandbox: true`）执行：
-
 ```powershell
-& '<REPO_PATH>\scripts\sidebar\launch-sidebar.ps1' -Stop -StateFile '<REPO_PATH>\tmp\sidebar_state_slash.json'
+& '<REPO_PATH>\scripts\sidebar\request-sidebar.ps1' -Action stop -ConversationId '<conversation_id>'
 ```
 
 ## 3. 进一步细节

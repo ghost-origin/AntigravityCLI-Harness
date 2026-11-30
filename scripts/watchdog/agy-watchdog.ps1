@@ -30,6 +30,7 @@ param(
     [string]$QuotaProbeCommands = '',
     [string]$QuotaResumePrompt = '',
     [int]$QuotaProbeWaitMs = 2200,
+    [string]$SidebarRequestDir = '',
     [switch]$DryRun
 )
 
@@ -90,6 +91,9 @@ if (-not $QuotaTimerDir) {
 }
 if (-not $QuotaStatusDir) {
     $QuotaStatusDir = CfgVal 'quota' 'status_dir' $RegistryDir
+}
+if (-not $SidebarRequestDir) {
+    $SidebarRequestDir = CfgVal 'sidebar' 'request_dir' (Join-Path $repoRoot 'tmp\sidebar_requests')
 }
 if ($QuotaBufferSeconds -lt 0) {
     try { $QuotaBufferSeconds = [int](CfgVal 'quota' 'buffer_seconds' '120') } catch { $QuotaBufferSeconds = 120 }
@@ -799,6 +803,73 @@ function Test-AndProcessQuotaTimer {
     } catch {}
 }
 
+function Test-AndProcessSidebarRequest {
+    if (-not $SidebarRequestDir -or -not $script:myConvId) { return }
+    $safeConv = Sanitize-ConvId $script:myConvId
+    if (-not $safeConv) { return }
+    $reqPath = Join-Path $SidebarRequestDir ($safeConv + '.json')
+    if (-not (Test-Path $reqPath)) { return }
+    $resPath = Join-Path $SidebarRequestDir ($safeConv + '.result.json')
+    $req = $null
+    try {
+        $req = Get-Content -Path $reqPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    } catch {}
+    Remove-Item -Path $reqPath -Force -ErrorAction SilentlyContinue
+    if (-not $req) { return }
+
+    $action = ([string]$req.action).Trim().ToLowerInvariant()
+    if ($action -notin @('open', 'restart', 'stop')) { $action = 'open' }
+    $reqId = [string]$req.request_id
+    $launcher = Join-Path $scriptsRoot 'sidebar\launch-sidebar.ps1'
+    $tmpDir = CfgVal 'paths' 'tmp_dir' (Join-Path $repoRoot 'tmp')
+    $stName = if ($ParentPid -gt 0) { "sidebar_state_$ParentPid.json" } else { 'sidebar_state_watchdog.json' }
+    $sbState = Join-Path $tmpDir $stName
+
+    $ok = $false
+    $outText = ''
+    $errText = ''
+    if (-not (Test-Path $launcher)) {
+        $errText = 'launch-sidebar.ps1 not found'
+    }
+    elseif ($DryRun) {
+        $ok = $true
+        $outText = 'DRYRUN:' + $action
+    }
+    else {
+        try {
+            $sbParams = @{ StateFile = $sbState }
+            if ($action -eq 'stop') {
+                $sbParams['Stop'] = $true
+            }
+            else {
+                $sbParams['ConversationId'] = $script:myConvId
+                if ($ParentPid -gt 0) { $sbParams['ParentPid'] = $ParentPid }
+                if ($action -eq 'restart') { $sbParams['Restart'] = $true }
+            }
+            $outText = (& $launcher @sbParams | Out-String).Trim()
+            $ok = $true
+        } catch {
+            $errText = $_.Exception.Message
+        }
+    }
+
+    Write-WatchLog ('sidebar request handled: action=' + $action + ' ok=' + $ok + ' out="' + $outText + '" err="' + $errText + '"')
+    try {
+        $resDir = Split-Path $resPath -Parent
+        if ($resDir -and -not (Test-Path $resDir)) { New-Item -ItemType Directory -Path $resDir -Force | Out-Null }
+        @{
+            ok = $ok
+            request_id = $reqId
+            action = $action
+            conversation_id = $script:myConvId
+            output = $outText
+            error = $errText
+            watchdog_pid = $PID
+            completed_at = [DateTimeOffset]::UtcNow.ToString('o')
+        } | ConvertTo-Json -Depth 4 | Set-Content -Path $resPath -Encoding UTF8
+    } catch {}
+}
+
 try {
 while ($true) {
     # 0. Exit cleanly if parent shell vanished; refresh target PID, conversation binding, and heartbeat
@@ -811,9 +882,10 @@ while ($true) {
         try { Write-PidHeartbeat $latest.FullName } catch {}
     }
 
-    # 1. Check dispatch_ready compact requests & per-conversation quota resume timers strictly owned by this watchdog
+    # 1. Check dispatch_ready compact requests, quota resume timers & interactive sidebar requests owned by this watchdog
     Test-AndDispatchReadyCompact
     Test-AndProcessQuotaTimer
+    Test-AndProcessSidebarRequest
 
     # 2. Non-blocking tail of cli-*.log
     $newLines = @()

@@ -5,11 +5,13 @@ param(
     [string]$BrainDir = '',
     [string]$StateFile = '',
     [int]$ParentPid = 0,
+    [long]$TermHwnd = 0,
     [string]$PythonExe = '',
     [Alias('NoResizeTerminal')]
     [switch]$NoDock,
     [switch]$NoClipboard,
     [switch]$NoBrowser,
+    [switch]$Restart,
     [switch]$Stop
 )
 
@@ -66,6 +68,23 @@ function Test-LocalHealth([string]$BaseUrl) {
 }
 
 if ($Stop) {
+    $stoppedAny = $false
+    if (Test-Path $dockRegDir) {
+        Get-ChildItem -Path $dockRegDir -Filter 'dock_*.json' -ErrorAction SilentlyContinue | ForEach-Object {
+            try {
+                $d = Get-Content -Path $_.FullName -Raw -Encoding UTF8 | ConvertFrom-Json
+                if ($d.url) {
+                    try { Invoke-LocalPost (([string]$d.url).TrimEnd('/') + '/api/shutdown') '{}' } catch {}
+                }
+                if ($d.pid) {
+                    Start-Sleep -Milliseconds 250
+                    Stop-Process -Id ([int]$d.pid) -Force -ErrorAction SilentlyContinue
+                }
+                $stoppedAny = $true
+            } catch {}
+            Remove-Item -Path $_.FullName -Force -ErrorAction SilentlyContinue
+        }
+    }
     if (Test-Path $StateFile) {
         try {
             $st = Get-Content -Path $StateFile -Raw -Encoding UTF8 | ConvertFrom-Json
@@ -149,17 +168,60 @@ using System.Text;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
 
-public static class AgyWinFinder {
+public static class AgyWinFinderV2 {
     [StructLayout(LayoutKind.Sequential)]
     public struct RECT { public int Left, Top, Right, Bottom; }
     public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
 
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr hWnd);
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
     [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
     [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetClassName(IntPtr hWnd, StringBuilder sb, int n);
+    [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+
+    public static bool IsValidWindow(long hwnd) {
+        return hwnd != 0 && IsWindow(new IntPtr(hwnd));
+    }
+
+    public static bool CloseWindowGraceful(long hwnd) {
+        if (hwnd == 0) return false;
+        IntPtr h = new IntPtr(hwnd);
+        if (!IsWindow(h)) return false;
+        return PostMessageW(h, 0x0010, IntPtr.Zero, IntPtr.Zero);
+    }
+
+    public static string GetWindowClass(long hwnd) {
+        if (hwnd == 0) return "";
+        var cls = new StringBuilder(128);
+        GetClassName(new IntPtr(hwnd), cls, 128);
+        return cls.ToString();
+    }
+
+    public static bool IsTerminalClass(string cls) {
+        return cls == "CASCADIA_HOSTING_WINDOW_CLASS" || cls == "ConsoleWindowClass";
+    }
+
+    public static long FindTerminalWindow() {
+        IntPtr fg = GetForegroundWindow();
+        if (fg != IntPtr.Zero && IsWindowVisible(fg)) {
+            string fgCls = GetWindowClass(fg.ToInt64());
+            if (IsTerminalClass(fgCls)) return fg.ToInt64();
+        }
+        long found = 0;
+        EnumWindows((h, l) => {
+            if (!IsWindowVisible(h)) return true;
+            string cls = GetWindowClass(h.ToInt64());
+            if (IsTerminalClass(cls)) {
+                found = h.ToInt64();
+                return false;
+            }
+            return true;
+        }, IntPtr.Zero);
+        return found != 0 ? found : (fg != IntPtr.Zero ? fg.ToInt64() : 0);
+    }
 
     public static HashSet<long> SnapshotChromeWindows() {
         var set = new HashSet<long>();
@@ -198,22 +260,86 @@ public static class AgyWinFinder {
 }
 '@
 
-if (-not ('AgyWinFinder' -as [type])) {
+if (-not ('AgyWinFinderV2' -as [type])) {
     Add-Type -TypeDefinition $winFindCode -ErrorAction SilentlyContinue
 }
 
-$termHwnd = [IntPtr]::Zero
+function Stop-SidebarRecord([string]$Url, [int]$ServerPid, [long]$EdgeHwnd) {
+    if ($Url) {
+        try { Invoke-LocalPost ($Url.TrimEnd('/') + '/api/shutdown') '{}' } catch {}
+    }
+    $deadline = [DateTime]::UtcNow.AddMilliseconds(2200)
+    $wmCloseSent = $false
+    while ([DateTime]::UtcNow -lt $deadline) {
+        $edgeAlive = ($EdgeHwnd -ne 0) -and ('AgyWinFinderV2' -as [type]) -and [AgyWinFinderV2]::IsValidWindow($EdgeHwnd)
+        $pidAlive = ($ServerPid -gt 0) -and ($null -ne (Get-Process -Id $ServerPid -ErrorAction SilentlyContinue))
+        if ((-not $edgeAlive) -and (-not $pidAlive)) { break }
+        if ($edgeAlive -and (-not $wmCloseSent) -and ([DateTime]::UtcNow -gt $deadline.AddMilliseconds(-1850))) {
+            try { [AgyWinFinderV2]::CloseWindowGraceful($EdgeHwnd) | Out-Null } catch {}
+            $wmCloseSent = $true
+        }
+        Start-Sleep -Milliseconds 80
+    }
+    if (($EdgeHwnd -ne 0) -and ('AgyWinFinderV2' -as [type]) -and [AgyWinFinderV2]::IsValidWindow($EdgeHwnd)) {
+        try { [AgyWinFinderV2]::CloseWindowGraceful($EdgeHwnd) | Out-Null } catch {}
+        Start-Sleep -Milliseconds 150
+    }
+    if ($ServerPid -gt 0) {
+        Stop-Process -Id $ServerPid -Force -ErrorAction SilentlyContinue
+    }
+}
+
+$termHwndVal = [long]$TermHwnd
+if (($termHwndVal -eq 0) -and ('AgyWinFinderV2' -as [type])) {
+    try { $termHwndVal = [AgyWinFinderV2]::FindTerminalWindow() } catch {}
+}
+
+if ($Restart) {
+    $dockFiles = @()
+    if (Test-Path $dockRegDir) {
+        $dockFiles = @(Get-ChildItem -Path $dockRegDir -Filter 'dock_*.json' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending)
+    }
+    $matchedDocks = @()
+    if ($termHwndVal -ne 0) {
+        foreach ($df in $dockFiles) {
+            if ($df.Name -eq "dock_$termHwndVal.json") { $matchedDocks += $df }
+        }
+    }
+    if ($matchedDocks.Count -eq 0 -and $dockFiles.Count -gt 0) {
+        $matchedDocks = $dockFiles
+    }
+    foreach ($df in $matchedDocks) {
+        try {
+            $d = Get-Content -Path $df.FullName -Raw -Encoding UTF8 | ConvertFrom-Json
+            if ($termHwndVal -eq 0 -and $d.term_hwnd) {
+                $candTh = [long]$d.term_hwnd
+                if (('AgyWinFinderV2' -as [type]) -and [AgyWinFinderV2]::IsValidWindow($candTh)) {
+                    $termHwndVal = $candTh
+                }
+            }
+            Stop-SidebarRecord -Url ([string]$d.url) -ServerPid ([int]($d.pid)) -EdgeHwnd ([long]($d.edge_hwnd))
+        } catch {}
+        Remove-Item -Path $df.FullName -Force -ErrorAction SilentlyContinue
+    }
+    if (Test-Path $StateFile) {
+        try {
+            $stOld = Get-Content -Path $StateFile -Raw -Encoding UTF8 | ConvertFrom-Json
+            Stop-SidebarRecord -Url ([string]$stOld.url) -ServerPid ([int]($stOld.pid)) -EdgeHwnd 0
+        } catch {}
+        Remove-Item -Path $StateFile -Force -ErrorAction SilentlyContinue
+    }
+}
+
 $beforeChrome = $null
-if ('AgyWinFinder' -as [type]) {
+if ('AgyWinFinderV2' -as [type]) {
     try {
-        $termHwnd = [AgyWinFinder]::GetForegroundWindow()
-        $beforeChrome = [AgyWinFinder]::SnapshotChromeWindows()
+        $beforeChrome = [AgyWinFinderV2]::SnapshotChromeWindows()
     } catch {}
 }
 
 # Reuse existing sidebar if this Windows Terminal window already has one docked
-if ((-not $NoDock) -and (-not $NoBrowser) -and ($termHwnd -ne [IntPtr]::Zero)) {
-    $dockRegFile = Join-Path $dockRegDir ("dock_$($termHwnd.ToInt64()).json")
+if ((-not $NoDock) -and (-not $NoBrowser) -and ($termHwndVal -ne 0)) {
+    $dockRegFile = Join-Path $dockRegDir ("dock_$termHwndVal.json")
     if (Test-Path $dockRegFile) {
         try {
             $existing = Get-Content -Path $dockRegFile -Raw -Encoding UTF8 | ConvertFrom-Json
@@ -282,17 +408,17 @@ if (-not $NoBrowser) {
             '--disable-session-crashed-bubble'
         )
         $edgeProc = Start-Process -FilePath $browser -ArgumentList ($bArgs -join ' ') -PassThru
-        if ((-not $NoDock) -and ($termHwnd -ne [IntPtr]::Zero) -and ('AgyWinFinder' -as [type])) {
+        if ((-not $NoDock) -and ($termHwndVal -ne 0) -and ('AgyWinFinderV2' -as [type])) {
             $edgeHwnd = [long]0
             $epId = if ($edgeProc) { [uint32]$edgeProc.Id } else { [uint32]0 }
-            for ($w = 0; $w -lt 30; $w++) {
+            for ($w = 0; $w -lt 45; $w++) {
                 Start-Sleep -Milliseconds 100
-                $edgeHwnd = [AgyWinFinder]::FindNewSidebarWindow($epId, $beforeChrome)
+                $edgeHwnd = [AgyWinFinderV2]::FindNewSidebarWindow($epId, $beforeChrome)
                 if ($edgeHwnd -ne 0) { break }
             }
             if ($edgeHwnd -ne 0) {
                 $payload = (@{
-                    term_hwnd = $termHwnd.ToInt64()
+                    term_hwnd = $termHwndVal
                     edge_hwnd = $edgeHwnd
                     width_ratio = $WidthRatio
                 } | ConvertTo-Json -Compress)
